@@ -3,6 +3,8 @@ use std::{net::SocketAddr, path::PathBuf, time::Duration};
 use anyhow::Context;
 use clap::{Parser, Subcommand};
 use mcphub_rs::{
+    capability::{CapabilityCatalog, CapabilityImplementation},
+    execution::{EffectStatus, Execution, ExecutionStatus, ExecutionStore},
     fixture,
     gateway::{MCP_PATH, UpstreamCommand, run_gateway},
     probe,
@@ -61,6 +63,41 @@ enum Command {
         #[arg(long, default_value = "hello through mcphub-rs")]
         message: String,
     },
+    /// Inspect experimental business-capability metadata.
+    Capability {
+        #[command(subcommand)]
+        command: CapabilityCommand,
+    },
+    /// Create and inspect experimental capability execution records.
+    Execution {
+        #[arg(long, default_value = "capability-experiment.sqlite3", global = true)]
+        database: PathBuf,
+        #[command(subcommand)]
+        command: ExecutionCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum CapabilityCommand {
+    /// Validate and print a capability catalog.
+    Inspect {
+        #[arg(long, default_value = "examples/customer-refund/capabilities.toml")]
+        definition: PathBuf,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ExecutionCommand {
+    /// Record a deterministic successful run without invoking its MCP tools.
+    Simulate {
+        capability: String,
+        #[arg(long, default_value = "examples/customer-refund/capabilities.toml")]
+        definition: PathBuf,
+    },
+    /// List recorded capability executions.
+    List,
+    /// Show one execution and its effect timeline.
+    Show { id: String },
 }
 
 #[tokio::main]
@@ -81,6 +118,114 @@ async fn main() -> anyhow::Result<()> {
         Command::FixtureNoisyStderr => fixture::run_noisy_stderr_stdio().await,
         Command::FixtureOversize => fixture::write_oversized_stdout(),
         Command::Probe { url, message } => run_probe(&url, &message).await,
+        Command::Capability { command } => run_capability_command(command),
+        Command::Execution { database, command } => run_execution_command(&database, command),
+    }
+}
+
+fn run_capability_command(command: CapabilityCommand) -> anyhow::Result<()> {
+    match command {
+        CapabilityCommand::Inspect { definition } => {
+            let catalog = CapabilityCatalog::load(&definition)?;
+            println!("Capability catalog: {}", definition.display());
+            println!("\nMCP servers");
+            for server in &catalog.servers {
+                println!("- {} ({})", server.id, server.name);
+            }
+            println!("\nCapabilities");
+            for capability in &catalog.capabilities {
+                println!("- {}: {}", capability.id, capability.name);
+                println!(
+                    "  owner: {}",
+                    capability.owner.as_deref().unwrap_or("unowned")
+                );
+                println!("  risk: {}", capability.risk);
+                println!("  effects:");
+                for effect in &capability.effects {
+                    let CapabilityImplementation::McpTool { server, tool } = &effect.implementation;
+                    println!("    - {server}.{tool}: {}", effect.label);
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+fn run_execution_command(
+    database: &std::path::Path,
+    command: ExecutionCommand,
+) -> anyhow::Result<()> {
+    let mut store = ExecutionStore::open(database)?;
+    match command {
+        ExecutionCommand::Simulate {
+            capability,
+            definition,
+        } => {
+            let catalog = CapabilityCatalog::load(&definition)?;
+            let capability = catalog.capability(&capability).with_context(|| {
+                format!(
+                    "capability `{capability}` is not defined in {}",
+                    definition.display()
+                )
+            })?;
+            let id = store.simulate(capability)?;
+            let execution = store
+                .get_execution(id.as_str())?
+                .context("simulated execution was not persisted")?;
+            print_execution(&execution);
+            println!("\nSimulation only: no MCP tool was invoked.");
+            Ok(())
+        }
+        ExecutionCommand::List => {
+            let executions = store.list_executions()?;
+            if executions.is_empty() {
+                println!("No executions recorded in {}", database.display());
+                return Ok(());
+            }
+            println!("STATUS\tCAPABILITY\tSTARTED\tID");
+            for execution in executions {
+                println!(
+                    "{}\t{}\t{}\t{}",
+                    execution.status, execution.capability_id, execution.started_at, execution.id
+                );
+            }
+            Ok(())
+        }
+        ExecutionCommand::Show { id } => {
+            let execution = store
+                .get_execution(&id)?
+                .with_context(|| format!("execution `{id}` does not exist"))?;
+            print_execution(&execution);
+            Ok(())
+        }
+    }
+}
+
+fn print_execution(execution: &Execution) {
+    println!("{} ({})", execution.capability_name, execution.id);
+    println!("Capability: {}", execution.capability_id);
+    println!("Owner: {}", execution.owner.as_deref().unwrap_or("unowned"));
+    println!("Risk: {}", execution.risk);
+    println!("Status: {}", execution.status);
+    println!("Started: {}", execution.started_at);
+    if let Some(completed_at) = &execution.completed_at {
+        println!("Completed: {completed_at}");
+    }
+    println!("\nTimeline");
+    for effect in &execution.effects {
+        let marker = match effect.status {
+            EffectStatus::Completed => "✓",
+            EffectStatus::Running => "→",
+            EffectStatus::Pending => "○",
+            EffectStatus::Failed => "✗",
+        };
+        println!(
+            "{marker} {}.{} — {}",
+            effect.server, effect.tool, effect.label
+        );
+    }
+    if execution.status == ExecutionStatus::Failed {
+        println!("\nExecution failed.");
     }
 }
 

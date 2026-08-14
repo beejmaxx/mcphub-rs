@@ -3,6 +3,11 @@
 This roadmap delivers one useful vertical slice before broadening the product.
 Milestones describe observable outcomes, not just code structure.
 
+The capability-runtime experiment is intentionally tracked outside these
+gateway milestones. The gateway baseline is frozen at
+`v0.0.1-poc-mcp-gateway`; experiments above it must not pull speculative
+workflow or product features into the gateway core.
+
 ## v0.0 — Foundation and protocol spike
 
 Status: implemented and verified locally on 2026-08-14.

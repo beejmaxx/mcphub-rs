@@ -1,7 +1,7 @@
 # mcphub-rs
 
-> Working title. The project should adopt a distinct product name before its
-> first tagged release.
+> Working repository name. The gateway baseline keeps this name; the strategic
+> experiment above it is described neutrally as a capability runtime.
 
 `mcphub-rs` is a Rust-native gateway for composing multiple Model
 Context Protocol (MCP) servers behind a small, secure, observable HTTP surface.
@@ -16,8 +16,29 @@ The v0.0 proof of concept is runnable. It supervises one in-repo stdio MCP
 fixture and re-exposes its tool catalog through modern Streamable HTTP at
 `http://127.0.0.1:3737/mcp/s/fixture`.
 
+The correct gateway primitive is frozen at `v0.0.1-poc-mcp-gateway`. Work after
+that tag tests a separate question: whether richer business-capability identity
+and execution history belong above MCP tools.
+
 - [Architecture and product design](docs/design.md)
 - [Implementation roadmap](ROADMAP.md)
+- [Capability runtime experiment](docs/capability-experiment.md)
+
+## Capability experiment
+
+The experiment adds `Capability` and `Execution` domain objects, SQLite-backed
+execution records, and one fake customer-refund scenario spanning payment, CRM,
+and notification MCP tool bindings. It deliberately simulates effects instead
+of invoking tools and contains no workflow control language.
+
+```console
+cargo run -- capability inspect
+cargo run -- execution simulate refund_customer
+cargo run -- execution list
+```
+
+See [the experiment note](docs/capability-experiment.md) for its boundary and
+evaluation criteria.
 
 ## Run the proof of concept
 
