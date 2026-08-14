@@ -1,4 +1,4 @@
-# Capability runtime experiment
+# Capability control-plane experiment
 
 Status: experimental
 
@@ -12,48 +12,41 @@ The gateway POC is frozen at `v0.0.1-poc-mcp-gateway`. This experiment is a
 separate layer and does not change the gateway transport, routing, security, or
 lifecycle model.
 
-## Minimal model
+## Current model
 
-A `Capability` supplies stable business identity, description, owner, risk, and
-one or more observable effects. Each effect currently has exactly one
-implementation:
+A versioned `Capability` supplies stable business identity, description, owner,
+risk, policy, declared effects, and compatible implementation IDs. A
+first-class `Principal` snapshot records the actor, organization, roles,
+assurance, and delegation chain used for admission. An implementation
+separately owns routing selectors, adapter, priority, and protocol-specific
+effect bindings.
 
-```text
-CapabilityImplementation::McpTool { server, tool }
-```
-
-An `Execution` snapshots that business metadata, records the status of each
-effect in SQLite, and identifies its execution backend. Policy-gated records
-also snapshot the principal, typed request evidence, decision, reason, and
-required approver. Duroxide-backed records store its durable instance ID; an
-approval-gated record explicitly has no runtime backend. The snapshot is
-intentional: a later catalog or policy edit must not rewrite what an earlier
-request meant.
+An `Execution` snapshots that business and authority context, appends policy
+decisions, records the complete routing explanation, and links to a runtime
+only after admission. A later catalog or policy edit cannot rewrite what an
+earlier request meant.
 
 ```text
-Capability
-    -> Execution
-        -> payment.refund
-        -> crm.update_case
-        -> notification.send_email
+Capability request
+    -> Principal snapshot
+    -> Policy decision
+    -> Routing decision
+    -> selected Implementation
+    -> optional runtime and effects
 ```
 
 ## What this is not
 
 The capability document is not a workflow language. It has no branches,
-retries, conditions, compensation, data mapping, timers, or scheduling. The
-ordered effect list exists only to make the experiment and its timeline
-deterministic.
+retries, conditions, compensation, data mapping, timers, or scheduling.
+Implementation bindings list observable fixture effects only to make the
+experiment and its audit timeline deterministic.
 
-The `execution simulate` command never invokes an MCP tool. It records a
-successful timeline so the shape can be evaluated before execution machinery
-is justified.
-
-The `execution run` command first evaluates the typed `refund_policy_v1` rule.
+The `execution run` command first evaluates a typed policy.
 A USD $50 support-agent refund is allowed and delegated to Duroxide. A USD
 $50,000 request is recorded as `awaiting_approval` for a `finance-manager`, and
-the Duroxide database is never opened. Policy denial is also modeled, but no
-approval lifecycle is implemented.
+the Duroxide database is never opened. Policy denial, missing routes, and
+ambiguous routes are also modeled, but no approval lifecycle is implemented.
 
 For allowed requests, Duroxide owns the durable orchestration and ordered
 activity history in a separate SQLite database. The capability layer stores
@@ -66,11 +59,15 @@ gateway or server.
 
 ```console
 cargo run -- capability inspect
-cargo run -- execution simulate refund_customer
 cargo run -- execution run refund_customer \
-  --principal support-agent --amount-cents 5000
+  --principal alice --role support-agent \
+  --amount-cents 5000 --region us --customer-type consumer
 cargo run -- execution run refund_customer \
-  --principal support-agent --amount-cents 5000000
+  --principal alice --role support-agent --amount-cents 5000000
+cargo run -- execution run employee_onboarding \
+  --principal bob --role hr-agent \
+  --employment-type contractor \
+  --definition examples/employee-onboarding/capabilities.toml
 cargo run -- execution list
 cargo run -- execution show EXECUTION_ID
 ```
@@ -96,18 +93,20 @@ definition, or if callers consistently need only the underlying MCP tools.
 
 ## Policy experiment boundary
 
-`refund_policy_v1` is ordinary typed Rust code, not a general policy engine or
-configuration language. It makes exactly three decisions:
+`refund_policy_v1` and `onboarding_policy_v1` are ordinary typed Rust code, not
+a general policy engine or configuration language. Refund policy makes three
+decisions:
 
 - a `support-agent` refund at or below USD $10,000 is allowed;
 - a larger `support-agent` refund requires `finance-manager` approval;
 - an unrecognized principal is denied.
 
-The policy is evaluated before any runtime is opened. Duroxide defensively
-requires an `Allow` decision when an execution is created. The experiment does
-not authenticate the principal, collect approval, resume an approved request,
-execute a real refund, or claim that these rules are production financial
-controls.
+Onboarding policy denies callers without the HR role, requires approval for
+admin access, and adds a `forbid github_access` obligation for contractors. The
+policy is evaluated before routing or runtime creation. The execution store and
+Duroxide adapter both enforce the recorded admission and route. The experiment
+does not authenticate principals, collect approval, execute real business
+operations, or claim production controls.
 
 ## Initial comparison with execution runtimes
 
@@ -157,3 +156,25 @@ That is positive evidence for the capability boundary, not yet evidence of a
 product. The remaining question is whether real operators or policy owners need
 this cross-runtime record enough to justify a separate system. External MCP
 invocation, a generic policy engine, and an approval workflow remain deferred.
+
+## Evidence from multiple implementations
+
+The refund fixture preserves `refund_customer@1` while selecting Stripe for US
+consumers, SAP for EU consumers, and a legacy implementation for enterprise
+customers. Callers no longer name payment systems. The onboarding fixture keeps
+identity, HR, Slack, and GitHub as implementation effects rather than exposing
+them as workflow syntax. For an acquired-company contractor, the
+higher-priority legacy implementation matches context but is removed by the
+policy obligation because it grants GitHub access; the contractor
+implementation is selected.
+
+That is positive evidence for a control plane: stable identity, authority,
+admission, and explainable implementation selection can remain distinct from
+runtime mechanics. It is still not product validation. The examples are typed,
+deterministic fixtures, and no enterprise operator has yet demonstrated that
+this cross-runtime record solves a sufficiently painful real problem.
+
+The next decision should therefore be external validation or falsification,
+not more infrastructure. The experiment should stop if real capabilities
+cannot share a contract across implementations or if policies need workflow
+internals.

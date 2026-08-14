@@ -12,9 +12,10 @@ use mcphub_rs::{
 use rmcp::model::{CallToolRequestParams, CallToolResponse, PaginatedRequestParams};
 use serde_json::json;
 use tokio::{
-    io::AsyncWriteExt,
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
     process::Command,
+    sync::oneshot,
     task::JoinHandle,
 };
 use tokio_util::sync::CancellationToken;
@@ -344,17 +345,45 @@ async fn sigterm_drains_the_gateway_and_kills_its_supervised_child() -> anyhow::
         .arg(&pid_file)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()?;
+    let stderr = gateway.stderr.take().context("gateway stderr is piped")?;
+    let (ready_sender, ready_receiver) = oneshot::channel();
+    let stderr_task = tokio::spawn(async move {
+        let mut lines = BufReader::new(stderr).lines();
+        let mut output = String::new();
+        let mut ready_sender = Some(ready_sender);
+        while let Some(line) = lines.next_line().await? {
+            if line.contains("gateway ready")
+                && let Some(sender) = ready_sender.take()
+            {
+                let _ = sender.send(());
+            }
+            output.push_str(&line);
+            output.push('\n');
+        }
+        std::io::Result::Ok(output)
+    });
 
     let fixture_pid = wait_for_pid(&pid_file).await?;
+    tokio::time::timeout(Duration::from_secs(6), ready_receiver)
+        .await
+        .context("gateway did not become ready before SIGTERM")?
+        .context("gateway exited before reporting readiness")?;
     let gateway_pid = i32::try_from(gateway.id().context("gateway has a PID")?)?;
     kill(Pid::from_raw(gateway_pid), Signal::SIGTERM)?;
     let status = tokio::time::timeout(Duration::from_secs(6), gateway.wait())
         .await
         .context("gateway ignored SIGTERM")??;
-    ensure!(status.success(), "gateway exited unsuccessfully: {status}");
+    let stderr = stderr_task
+        .await
+        .context("join gateway stderr reader")?
+        .context("read gateway stderr")?;
+    ensure!(
+        status.success(),
+        "gateway exited unsuccessfully: {status}; stderr: {stderr}",
+    );
     wait_for_process_exit(fixture_pid).await?;
     let _ = std::fs::remove_file(pid_file);
     Ok(())

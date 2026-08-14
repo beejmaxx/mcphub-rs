@@ -28,106 +28,272 @@ fn run(arguments: &[&str]) -> anyhow::Result<String> {
 }
 
 #[test]
-fn compares_allowed_and_approval_gated_refunds() -> anyhow::Result<()> {
-    let database = temporary_database("capability");
-    let runtime_database = temporary_database("duroxide");
-    let blocked_runtime_database = temporary_database("blocked-duroxide");
+#[allow(clippy::too_many_lines)]
+fn routes_refunds_without_starting_blocked_requests() -> anyhow::Result<()> {
+    let database = temporary_database("refund-control-plane");
+    let runtime = temporary_database("refund-duroxide");
+    let blocked_runtime = temporary_database("refund-blocked-duroxide");
     let database_arg = database.to_string_lossy().into_owned();
-    let runtime_database_arg = runtime_database.to_string_lossy().into_owned();
-    let blocked_runtime_database_arg = blocked_runtime_database.to_string_lossy().into_owned();
+    let runtime_arg = runtime.to_string_lossy().into_owned();
+    let blocked_runtime_arg = blocked_runtime.to_string_lossy().into_owned();
 
     let inspect = run(&["capability", "inspect"])?;
-    ensure!(inspect.contains("payment.refund"));
-    ensure!(inspect.contains("crm.update_case"));
-    ensure!(inspect.contains("notification.send_email"));
-    ensure!(inspect.contains("policy: refund_policy_v1"));
+    ensure!(inspect.contains("refund_customer@1"));
+    ensure!(inspect.contains("refund.stripe_mcp.v1"));
+    ensure!(inspect.contains("refund.sap.v1"));
+    ensure!(inspect.contains("refund.legacy.v1"));
 
-    let simulated = run(&[
-        "execution",
-        "simulate",
-        "refund_customer",
-        "--database",
-        &database_arg,
-    ])?;
-    ensure!(simulated.contains("Simulation only: no MCP tool was invoked."));
-    ensure!(simulated.contains("Backend: simulated"));
-    ensure!(simulated.contains("✓ payment.refund — Refund payment"));
-
-    let first_line = simulated.lines().next().context("execution title")?;
-    let execution_id = first_line
-        .strip_prefix("Refund Customer (")
-        .and_then(|line| line.strip_suffix(')'))
-        .context("execution id in title")?;
-
-    let listed = run(&["execution", "list", "--database", &database_arg])?;
-    ensure!(listed.contains(execution_id));
-    ensure!(listed.contains("completed\tsimulated\trefund_customer"));
-
-    let shown = run(&[
-        "execution",
-        "show",
-        execution_id,
-        "--database",
-        &database_arg,
-    ])?;
-    ensure!(shown.contains("✓ crm.update_case — Update CRM case"));
-    ensure!(shown.contains("✓ notification.send_email — Send refund confirmation"));
-
-    let durable = run(&[
+    let stripe = run(&[
         "execution",
         "run",
         "refund_customer",
         "--principal",
+        "alice",
+        "--role",
         "support-agent",
         "--amount-cents",
         "5000",
+        "--region",
+        "us",
+        "--customer-type",
+        "consumer",
         "--database",
         &database_arg,
         "--runtime-database",
-        &runtime_database_arg,
+        &runtime_arg,
     ])?;
-    ensure!(durable.contains("Backend: duroxide:cap-"));
-    ensure!(durable.contains("Decision: allow"));
-    ensure!(durable.contains("Evidence: refund amount USD $50.00"));
-    ensure!(durable.contains("Policy allowed execution."));
-    ensure!(durable.contains("Duroxide persisted the orchestration"));
-    ensure!(durable.contains("not external servers"));
+    ensure!(stripe.contains("Capability: refund_customer@1"));
+    ensure!(stripe.contains("Actor: alice (human)"));
+    ensure!(stripe.contains("Roles: support-agent"));
+    ensure!(stripe.contains("Implementation: refund.stripe_mcp.v1"));
+    ensure!(stripe.contains("Outcome: selected"));
+    ensure!(stripe.contains("✓ stripe.refund — Refund payment"));
 
-    let awaiting_approval = run(&[
+    let sap = run(&[
         "execution",
         "run",
         "refund_customer",
         "--principal",
+        "alice",
+        "--role",
+        "support-agent",
+        "--amount-cents",
+        "5000",
+        "--region",
+        "eu",
+        "--customer-type",
+        "consumer",
+        "--database",
+        &database_arg,
+        "--runtime-database",
+        &runtime_arg,
+    ])?;
+    ensure!(sap.contains("Implementation: refund.sap.v1"));
+    ensure!(sap.contains("✓ sap.refund_payment — Refund payment"));
+
+    let legacy = run(&[
+        "execution",
+        "run",
+        "refund_customer",
+        "--principal",
+        "finance",
+        "--role",
+        "finance-manager",
+        "--amount-cents",
+        "5000000",
+        "--region",
+        "us",
+        "--customer-type",
+        "enterprise",
+        "--database",
+        &database_arg,
+        "--runtime-database",
+        &runtime_arg,
+    ])?;
+    ensure!(legacy.contains("Implementation: refund.legacy.v1"));
+    ensure!(legacy.contains("✓ legacy-payment.refund — Refund payment"));
+
+    let approval = run(&[
+        "execution",
+        "run",
+        "refund_customer",
+        "--principal",
+        "alice",
+        "--role",
         "support-agent",
         "--amount-cents",
         "5000000",
         "--database",
         &database_arg,
         "--runtime-database",
-        &blocked_runtime_database_arg,
+        &blocked_runtime_arg,
     ])?;
-    ensure!(awaiting_approval.contains("Backend: not-started"));
-    ensure!(awaiting_approval.contains("Status: awaiting_approval"));
-    ensure!(awaiting_approval.contains("Decision: require_approval"));
-    ensure!(awaiting_approval.contains("Evidence: refund amount USD $50000.00"));
-    ensure!(awaiting_approval.contains("Required approval role: finance-manager"));
-    ensure!(awaiting_approval.contains("Runtime not started"));
+    ensure!(approval.contains("Status: awaiting_approval"));
+    ensure!(approval.contains("Implementation: not-selected"));
+    ensure!(approval.contains("Decision: require_approval"));
+    ensure!(approval.contains("Required approval role: finance-manager"));
+    ensure!(!approval.contains("\nRouting\n"));
     ensure!(
-        !blocked_runtime_database.exists(),
-        "approval-gated request must not create a Duroxide database"
+        !blocked_runtime.exists(),
+        "approval-gated request must not create a runtime database"
     );
 
-    let listed = run(&["execution", "list", "--database", &database_arg])?;
-    ensure!(listed.contains("completed\tduroxide:cap-"));
-    ensure!(listed.contains("awaiting_approval\tnot-started\trefund_customer"));
-    ensure!(listed.contains("\trefund_customer\t"));
+    let no_match = run(&[
+        "execution",
+        "run",
+        "refund_customer",
+        "--principal",
+        "alice",
+        "--role",
+        "support-agent",
+        "--amount-cents",
+        "5000",
+        "--region",
+        "apac",
+        "--database",
+        &database_arg,
+        "--runtime-database",
+        &blocked_runtime_arg,
+    ])?;
+    ensure!(no_match.contains("Status: failed"));
+    ensure!(no_match.contains("Outcome: no_match"));
+    ensure!(no_match.contains("Runtime not started: routing failed closed."));
+    ensure!(!blocked_runtime.exists());
 
-    std::fs::remove_file(&database)
-        .with_context(|| format!("remove temporary database {}", database.display()))?;
-    remove_if_present(&runtime_database)?;
-    remove_if_present(&runtime_database.with_extension("sqlite3-shm"))?;
-    remove_if_present(&runtime_database.with_extension("sqlite3-wal"))?;
+    let listed = run(&["execution", "list", "--database", &database_arg])?;
+    ensure!(
+        listed.contains("completed\tduroxide:cap-") && listed.contains("\trefund_customer@1\t"),
+        "unexpected list output:\n{listed}"
+    );
+    ensure!(listed.contains("awaiting_approval\tnot-started\trefund_customer@1"));
+
+    cleanup_database(&database)?;
+    cleanup_database(&runtime)?;
     Ok(())
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn routes_onboarding_while_policy_controls_effects() -> anyhow::Result<()> {
+    let database = temporary_database("onboarding-control-plane");
+    let runtime = temporary_database("onboarding-duroxide");
+    let blocked_runtime = temporary_database("onboarding-blocked-duroxide");
+    let database_arg = database.to_string_lossy().into_owned();
+    let runtime_arg = runtime.to_string_lossy().into_owned();
+    let blocked_runtime_arg = blocked_runtime.to_string_lossy().into_owned();
+    let definition = "examples/employee-onboarding/capabilities.toml";
+
+    let contractor = run(&[
+        "execution",
+        "run",
+        "employee_onboarding",
+        "--principal",
+        "bob",
+        "--role",
+        "hr-agent",
+        "--organization",
+        "acquired-co",
+        "--employment-type",
+        "contractor",
+        "--definition",
+        definition,
+        "--database",
+        &database_arg,
+        "--runtime-database",
+        &runtime_arg,
+    ])?;
+    ensure!(contractor.contains("Implementation: onboarding.contractor.v1"));
+    ensure!(contractor.contains("Obligation: forbid effect github_access"));
+    ensure!(contractor.contains(
+        "× onboarding.legacy.v1 [priority 200] — policy forbids declared effect `github_access`"
+    ));
+    ensure!(contractor.contains("✓ hr.create_contractor — Create HR record"));
+    ensure!(!contractor.contains("github.grant_access"));
+
+    let employee = run(&[
+        "execution",
+        "run",
+        "employee_onboarding",
+        "--principal",
+        "bob",
+        "--role",
+        "hr-agent",
+        "--organization",
+        "acme",
+        "--employment-type",
+        "employee",
+        "--definition",
+        definition,
+        "--database",
+        &database_arg,
+        "--runtime-database",
+        &runtime_arg,
+    ])?;
+    ensure!(employee.contains("Implementation: onboarding.employee.v1"));
+    ensure!(employee.contains("✓ github.grant_access — Grant GitHub access"));
+
+    let legacy = run(&[
+        "execution",
+        "run",
+        "employee_onboarding",
+        "--principal",
+        "bob",
+        "--role",
+        "hr-agent",
+        "--organization",
+        "acquired-co",
+        "--employment-type",
+        "employee",
+        "--definition",
+        definition,
+        "--database",
+        &database_arg,
+        "--runtime-database",
+        &runtime_arg,
+    ])?;
+    ensure!(legacy.contains("Implementation: onboarding.legacy.v1"));
+    ensure!(legacy.contains("✓ legacy-hr.create_worker — Create HR record"));
+
+    let admin = run(&[
+        "execution",
+        "run",
+        "employee_onboarding",
+        "--principal",
+        "bob",
+        "--role",
+        "hr-agent",
+        "--employment-type",
+        "employee",
+        "--requested-access",
+        "admin",
+        "--definition",
+        definition,
+        "--database",
+        &database_arg,
+        "--runtime-database",
+        &blocked_runtime_arg,
+    ])?;
+    ensure!(admin.contains("Status: awaiting_approval"));
+    ensure!(admin.contains("Required approval role: identity-admin"));
+    ensure!(!admin.contains("\nRouting\n"));
+    ensure!(
+        !blocked_runtime.exists(),
+        "approval-gated onboarding must not create a runtime database"
+    );
+
+    cleanup_database(&database)?;
+    cleanup_database(&runtime)?;
+    Ok(())
+}
+
+fn cleanup_database(path: &std::path::Path) -> anyhow::Result<()> {
+    remove_if_present(path)?;
+    let filename = path
+        .file_name()
+        .context("database filename")?
+        .to_string_lossy();
+    remove_if_present(&path.with_file_name(format!("{filename}-shm")))?;
+    remove_if_present(&path.with_file_name(format!("{filename}-wal")))
 }
 
 fn remove_if_present(path: &std::path::Path) -> anyhow::Result<()> {

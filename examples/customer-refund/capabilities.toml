@@ -1,6 +1,14 @@
 [[server]]
-id = "payment"
-name = "payment-mcp"
+id = "stripe"
+name = "stripe-mcp"
+
+[[server]]
+id = "sap"
+name = "sap-payment-mcp"
+
+[[server]]
+id = "legacy-payment"
+name = "legacy-payment-mcp"
 
 [[server]]
 id = "crm"
@@ -12,29 +20,122 @@ name = "notification-mcp"
 
 [[capability]]
 id = "refund_customer"
+version = 1
 name = "Refund Customer"
-description = "Refund a customer payment and record the customer-facing effects"
+description = "Refund a customer payment without exposing the payment implementation to callers"
 owner = "customer-operations"
 risk = "high"
 policy = "refund_policy_v1"
+implementations = [
+  "refund.stripe_mcp.v1",
+  "refund.sap.v1",
+  "refund.legacy.v1",
+]
 
 [[capability.effect]]
 id = "refund_payment"
 label = "Refund payment"
-protocol = "mcp"
-server = "payment"
-tool = "refund"
 
 [[capability.effect]]
 id = "update_case"
 label = "Update CRM case"
-protocol = "mcp"
-server = "crm"
-tool = "update_case"
 
 [[capability.effect]]
 id = "notify_customer"
 label = "Send refund confirmation"
+
+[[implementation]]
+id = "refund.stripe_mcp.v1"
+capability = "refund_customer"
+capability_version = 1
+priority = 100
+
+[implementation.adapter]
+kind = "duroxide"
+workflow = "refund_customer_stripe"
+
+[implementation.eligibility]
+region = ["us"]
+customer_type = ["consumer"]
+
+[[implementation.effect]]
+id = "refund_payment"
+protocol = "mcp"
+server = "stripe"
+tool = "refund"
+
+[[implementation.effect]]
+id = "update_case"
+protocol = "mcp"
+server = "crm"
+tool = "update_case"
+
+[[implementation.effect]]
+id = "notify_customer"
+protocol = "mcp"
+server = "notification"
+tool = "send_email"
+
+[[implementation]]
+id = "refund.sap.v1"
+capability = "refund_customer"
+capability_version = 1
+priority = 100
+
+[implementation.adapter]
+kind = "duroxide"
+workflow = "refund_customer_sap"
+
+[implementation.eligibility]
+region = ["eu"]
+customer_type = ["consumer"]
+
+[[implementation.effect]]
+id = "refund_payment"
+protocol = "mcp"
+server = "sap"
+tool = "refund_payment"
+
+[[implementation.effect]]
+id = "update_case"
+protocol = "mcp"
+server = "crm"
+tool = "update_case"
+
+[[implementation.effect]]
+id = "notify_customer"
+protocol = "mcp"
+server = "notification"
+tool = "send_email"
+
+[[implementation]]
+id = "refund.legacy.v1"
+capability = "refund_customer"
+capability_version = 1
+priority = 200
+
+[implementation.adapter]
+kind = "duroxide"
+workflow = "refund_customer_legacy"
+
+[implementation.eligibility]
+region = ["us", "eu"]
+customer_type = ["enterprise"]
+
+[[implementation.effect]]
+id = "refund_payment"
+protocol = "mcp"
+server = "legacy-payment"
+tool = "refund"
+
+[[implementation.effect]]
+id = "update_case"
+protocol = "mcp"
+server = "crm"
+tool = "update_case"
+
+[[implementation.effect]]
+id = "notify_customer"
 protocol = "mcp"
 server = "notification"
 tool = "send_email"

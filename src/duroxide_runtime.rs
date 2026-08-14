@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     capability::Capability,
     execution::{ExecutionBackend, ExecutionId, ExecutionStore},
-    policy::PolicyEvaluation,
+    implementation::{AdapterBinding, ImplementationBinding},
 };
 
 const ORCHESTRATION_NAME: &str = "CapabilityExecution";
@@ -86,51 +86,57 @@ impl DuroxideRuntime {
     pub async fn run(
         &self,
         store: &mut ExecutionStore,
+        execution: &ExecutionId,
         capability: &Capability,
-        policy: &PolicyEvaluation,
+        implementation: &ImplementationBinding,
     ) -> anyhow::Result<ExecutionId> {
+        ensure!(
+            matches!(implementation.adapter, AdapterBinding::Duroxide { .. }),
+            "Duroxide runtime requires a Duroxide implementation binding"
+        );
         let instance_id = format!("cap-{}", uuid::Uuid::new_v4().simple());
-        let execution = store.start_authorized_execution(
+        store.delegate_execution(
+            execution,
             capability,
+            implementation,
             &ExecutionBackend::Duroxide {
                 instance_id: instance_id.clone(),
             },
-            policy,
         )?;
 
-        let completed_effects = match self.execute(capability, &instance_id).await {
+        let completed_effects = match self.execute(implementation, &instance_id).await {
             Ok(completed_effects) => completed_effects,
             Err(error) => {
-                store.fail_execution(&execution, "Duroxide orchestration failed")?;
+                store.fail_execution(execution, "Duroxide orchestration failed")?;
                 return Err(error);
             }
         };
         for effect_id in completed_effects {
-            store.start_effect(&execution, &effect_id)?;
-            store.complete_effect(&execution, &effect_id)?;
+            store.start_effect(execution, &effect_id)?;
+            store.complete_effect(execution, &effect_id)?;
         }
-        store.complete_execution(&execution)?;
-        Ok(execution)
+        store.complete_execution(execution)?;
+        Ok(execution.clone())
     }
 
     async fn execute(
         &self,
-        capability: &Capability,
+        implementation: &ImplementationBinding,
         instance_id: &str,
     ) -> anyhow::Result<Vec<String>> {
-        let effects = capability
+        let effects = implementation
             .effects
             .iter()
             .map(|effect| RuntimeEffect {
                 id: effect.id.clone(),
                 activity_name: format!(
                     "mcp/{}/{}@{}",
-                    effect.implementation.server(),
-                    effect.implementation.tool(),
+                    effect.binding.server(),
+                    effect.binding.tool(),
                     effect.id
                 ),
-                server: effect.implementation.server().to_string(),
-                tool: effect.implementation.tool().to_string(),
+                server: effect.binding.server().to_string(),
+                tool: effect.binding.tool().to_string(),
             })
             .collect::<Vec<_>>();
         let expected_effects = effects
@@ -245,8 +251,14 @@ mod tests {
     use super::*;
     use crate::{
         capability::CapabilityCatalog,
+        control_plane::admit,
         execution::ExecutionStatus,
         policy::{RefundPolicyV1, RefundRequest},
+        principal::{
+            AssuranceLevel, OrganizationId, Principal, PrincipalContext, PrincipalId,
+            PrincipalKind, Role,
+        },
+        routing::RoutingContext,
     };
 
     #[tokio::test]
@@ -263,11 +275,38 @@ mod tests {
             .await
             .expect("Duroxide runtime");
         let mut store = ExecutionStore::open_in_memory().expect("execution store");
-        let request = RefundRequest::new("support-agent", 5_000).expect("refund request");
-        let policy = RefundPolicyV1::evaluate(capability, &request).expect("policy evaluation");
+        let principal = PrincipalContext::new(
+            Principal {
+                id: PrincipalId::new("alice").expect("principal"),
+                kind: PrincipalKind::Human,
+            },
+            OrganizationId::new("acme").expect("organization"),
+            [Role::new("support-agent").expect("role")],
+            Vec::new(),
+            AssuranceLevel::Verified,
+        )
+        .expect("principal context");
+        let request = RefundRequest::new(5_000).expect("refund request");
+        let policy =
+            RefundPolicyV1::evaluate(capability, &principal, &request).expect("policy evaluation");
+        let admission = admit(
+            &mut store,
+            &catalog,
+            capability,
+            &policy,
+            RoutingContext::from_pairs([("region", "us"), ("customer_type", "consumer")])
+                .expect("routing context"),
+        )
+        .expect("admit execution");
+        let implementation = admission.implementation.expect("selected implementation");
 
         let id = runtime
-            .run(&mut store, capability, &policy)
+            .run(
+                &mut store,
+                &admission.execution_id,
+                capability,
+                &implementation,
+            )
             .await
             .expect("execute capability");
         let execution = store
@@ -282,7 +321,14 @@ mod tests {
                 panic!("expected Duroxide backend")
             }
         };
-        assert_eq!(execution.policy, Some(policy));
+        assert_eq!(execution.decisions[0].evaluation, policy);
+        assert_eq!(
+            execution
+                .implementation_id
+                .as_ref()
+                .map(crate::implementation::ImplementationId::as_str),
+            Some("refund.stripe_mcp.v1")
+        );
         assert_eq!(execution.effects.len(), 3);
 
         drop(runtime);

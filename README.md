@@ -1,7 +1,7 @@
 # mcphub-rs
 
 > Working repository name. The gateway baseline keeps this name; the strategic
-> experiment above it is described neutrally as a capability runtime.
+> experiment above it is described neutrally as a capability control plane.
 
 `mcphub-rs` is a Rust-native gateway for composing multiple Model
 Context Protocol (MCP) servers behind a small, secure, observable HTTP surface.
@@ -22,29 +22,30 @@ and execution history belong above MCP tools.
 
 - [Architecture and product design](docs/design.md)
 - [Implementation roadmap](ROADMAP.md)
-- [Capability runtime experiment](docs/capability-experiment.md)
+- [Capability experiment](docs/capability-experiment.md)
+- [Control-plane domain contract](docs/control-plane-domain.md)
 
 ## Capability experiment
 
-The experiment adds `Capability` and `Execution` domain objects, SQLite-backed
-execution records, and one fake customer-refund scenario spanning payment, CRM,
-and notification MCP tool bindings. It can either simulate effects or run them
-as fixture activities in a real Duroxide orchestration. A typed refund policy
-runs before Duroxide: small support refunds proceed, while refunds over USD
-$10,000 are persisted as awaiting finance approval without starting a runtime.
-No path invokes an external MCP server, and the repository contains no workflow
-or policy language.
+The experiment now models `Capability`, `Principal`, `Policy`, implementation
+routing, and `Execution` above the gateway. SQLite stores immutable principal
+snapshots, append-only policy decisions, routing explanations, runtime links,
+and effects. Refund and employee-onboarding fixtures test whether one business
+capability can remain stable while context and policy choose among multiple
+implementations. Denied, approval-gated, unmatched, and ambiguous requests stop
+before a runtime is created.
 
 ```console
 cargo run -- capability inspect
-cargo run -- execution simulate refund_customer
-cargo run -- execution run refund_customer --principal support-agent --amount-cents 5000
-cargo run -- execution run refund_customer --principal support-agent --amount-cents 5000000
+cargo run -- execution run refund_customer \
+  --principal alice --role support-agent \
+  --amount-cents 5000 --region us --customer-type consumer
 cargo run -- execution list
 ```
 
-See [the experiment note](docs/capability-experiment.md) for its boundary and
-evaluation criteria.
+See [the experiment note](docs/capability-experiment.md) and
+[domain contract](docs/control-plane-domain.md) for its boundary and evaluation
+criteria.
 
 ## Run the proof of concept
 

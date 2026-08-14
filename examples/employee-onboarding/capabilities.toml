@@ -1,0 +1,155 @@
+[[server]]
+id = "identity"
+name = "identity-mcp"
+
+[[server]]
+id = "hr"
+name = "hr-api-fixture"
+
+[[server]]
+id = "slack"
+name = "slack-mcp"
+
+[[server]]
+id = "github"
+name = "github-mcp"
+
+[[server]]
+id = "legacy-hr"
+name = "legacy-hr-api-fixture"
+
+[[capability]]
+id = "employee_onboarding"
+version = 1
+name = "Employee Onboarding"
+description = "Provision a worker using an implementation selected by employment and organization context"
+owner = "people-operations"
+risk = "high"
+policy = "onboarding_policy_v1"
+implementations = [
+  "onboarding.employee.v1",
+  "onboarding.contractor.v1",
+  "onboarding.legacy.v1",
+]
+
+[[capability.effect]]
+id = "identity_account"
+label = "Create identity account"
+
+[[capability.effect]]
+id = "hr_record"
+label = "Create HR record"
+
+[[capability.effect]]
+id = "slack_account"
+label = "Create Slack account"
+
+[[capability.effect]]
+id = "github_access"
+label = "Grant GitHub access"
+conditional = true
+
+[[implementation]]
+id = "onboarding.employee.v1"
+capability = "employee_onboarding"
+capability_version = 1
+priority = 100
+
+[implementation.adapter]
+kind = "duroxide"
+workflow = "employee_onboarding_standard"
+
+[implementation.eligibility]
+employment_type = ["employee"]
+
+[[implementation.effect]]
+id = "identity_account"
+protocol = "mcp"
+server = "identity"
+tool = "create_account"
+
+[[implementation.effect]]
+id = "hr_record"
+protocol = "mcp"
+server = "hr"
+tool = "create_employee"
+
+[[implementation.effect]]
+id = "slack_account"
+protocol = "mcp"
+server = "slack"
+tool = "create_account"
+
+[[implementation.effect]]
+id = "github_access"
+protocol = "mcp"
+server = "github"
+tool = "grant_access"
+
+[[implementation]]
+id = "onboarding.contractor.v1"
+capability = "employee_onboarding"
+capability_version = 1
+priority = 100
+
+[implementation.adapter]
+kind = "duroxide"
+workflow = "employee_onboarding_contractor"
+
+[implementation.eligibility]
+employment_type = ["contractor"]
+
+[[implementation.effect]]
+id = "identity_account"
+protocol = "mcp"
+server = "identity"
+tool = "create_contractor_account"
+
+[[implementation.effect]]
+id = "hr_record"
+protocol = "mcp"
+server = "hr"
+tool = "create_contractor"
+
+[[implementation.effect]]
+id = "slack_account"
+protocol = "mcp"
+server = "slack"
+tool = "create_guest_account"
+
+[[implementation]]
+id = "onboarding.legacy.v1"
+capability = "employee_onboarding"
+capability_version = 1
+priority = 200
+
+[implementation.adapter]
+kind = "duroxide"
+workflow = "employee_onboarding_legacy"
+
+[implementation.eligibility]
+organization = ["acquired-co"]
+
+[[implementation.effect]]
+id = "identity_account"
+protocol = "mcp"
+server = "identity"
+tool = "create_legacy_account"
+
+[[implementation.effect]]
+id = "hr_record"
+protocol = "mcp"
+server = "legacy-hr"
+tool = "create_worker"
+
+[[implementation.effect]]
+id = "slack_account"
+protocol = "mcp"
+server = "slack"
+tool = "create_account"
+
+[[implementation.effect]]
+id = "github_access"
+protocol = "mcp"
+server = "github"
+tool = "grant_legacy_access"

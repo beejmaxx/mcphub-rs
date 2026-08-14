@@ -1,16 +1,20 @@
-//! Typed policy experiment for capability execution.
+//! Typed admission policies for the capability control-plane experiment.
 
 use std::fmt;
 
 use anyhow::{Context, ensure};
 use serde::{Deserialize, Serialize};
 
-use crate::capability::Capability;
+use crate::{
+    capability::{Capability, validate_identifier},
+    principal::PrincipalSnapshot,
+};
 
 pub const REFUND_POLICY_V1: &str = "refund_policy_v1";
+pub const ONBOARDING_POLICY_V1: &str = "onboarding_policy_v1";
 pub const REFUND_AUTO_APPROVAL_LIMIT_CENTS: u64 = 1_000_000;
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct PolicyId(String);
 
@@ -19,7 +23,7 @@ impl PolicyId {
     ///
     /// # Errors
     ///
-    /// Returns an error when the identifier is empty, oversized, or contains whitespace.
+    /// Returns an error when the identifier is invalid.
     pub fn new(value: impl Into<String>) -> anyhow::Result<Self> {
         let value = value.into();
         validate_identifier("policy id", &value)?;
@@ -37,37 +41,16 @@ impl fmt::Display for PolicyId {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct PrincipalId(String);
-
-impl PrincipalId {
-    /// Construct a validated principal identifier.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the identifier is empty, oversized, or contains whitespace.
-    pub fn new(value: impl Into<String>) -> anyhow::Result<Self> {
-        let value = value.into();
-        validate_identifier("principal id", &value)?;
-        Ok(Self(value))
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl fmt::Display for PrincipalId {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.0)
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum PolicyEvidence {
-    RefundAmountUsd { amount_cents: u64 },
+    RefundAmountUsd {
+        amount_cents: u64,
+    },
+    EmployeeOnboarding {
+        employment_type: EmploymentType,
+        requested_access: AccessLevel,
+    },
 }
 
 impl fmt::Display for PolicyEvidence {
@@ -79,15 +62,46 @@ impl fmt::Display for PolicyEvidence {
                 amount_cents / 100,
                 amount_cents % 100
             ),
+            Self::EmployeeOnboarding {
+                employment_type,
+                requested_access,
+            } => write!(
+                formatter,
+                "{employment_type} onboarding with {requested_access} access"
+            ),
         }
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Obligation {
+    ForbidEffect { effect_id: String },
+}
+
+impl fmt::Display for Obligation {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ForbidEffect { effect_id } => write!(formatter, "forbid effect {effect_id}"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum PolicyDecision {
-    Allow { reason: String },
-    Deny { reason: String },
-    RequireApproval { role: String, reason: String },
+    Allow {
+        reason: String,
+        #[serde(default)]
+        obligations: Vec<Obligation>,
+    },
+    Deny {
+        reason: String,
+    },
+    RequireApproval {
+        role: String,
+        reason: String,
+    },
 }
 
 impl PolicyDecision {
@@ -97,9 +111,16 @@ impl PolicyDecision {
 
     pub fn reason(&self) -> &str {
         match self {
-            Self::Allow { reason }
+            Self::Allow { reason, .. }
             | Self::Deny { reason }
             | Self::RequireApproval { reason, .. } => reason,
+        }
+    }
+
+    pub fn obligations(&self) -> &[Obligation] {
+        match self {
+            Self::Allow { obligations, .. } => obligations,
+            Self::Deny { .. } | Self::RequireApproval { .. } => &[],
         }
     }
 
@@ -118,27 +139,23 @@ impl PolicyDecision {
         }
     }
 
-    pub(crate) fn from_storage(
-        kind: &str,
-        reason: String,
-        approval_role: Option<String>,
-    ) -> anyhow::Result<Self> {
-        ensure!(!reason.trim().is_empty(), "stored policy reason is empty");
-        match (kind, approval_role) {
-            ("allow", None) => Ok(Self::Allow { reason }),
-            ("deny", None) => Ok(Self::Deny { reason }),
-            ("require_approval", Some(role)) if !role.trim().is_empty() => {
-                validate_identifier("approval role", &role)?;
-                Ok(Self::RequireApproval { role, reason })
-            }
-            ("allow" | "deny", Some(_)) => {
-                anyhow::bail!("stored `{kind}` decision unexpectedly has an approval role")
-            }
-            ("require_approval", None) => {
-                anyhow::bail!("stored approval decision is missing its role")
-            }
-            (kind, _) => anyhow::bail!("unknown stored policy decision `{kind}`"),
+    pub(crate) fn validate(&self) -> anyhow::Result<()> {
+        ensure!(!self.reason().trim().is_empty(), "policy reason is empty");
+        ensure!(
+            self.reason().len() <= 1024,
+            "policy reason exceeds 1024 bytes"
+        );
+        if let Some(role) = self.approval_role() {
+            validate_identifier("approval role", role)?;
         }
+        for obligation in self.obligations() {
+            match obligation {
+                Obligation::ForbidEffect { effect_id } => {
+                    validate_identifier("forbidden effect", effect_id)?;
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -148,106 +165,170 @@ impl fmt::Display for PolicyDecision {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PolicyEvaluation {
     pub policy_id: PolicyId,
-    pub principal: PrincipalId,
+    pub principal: PrincipalSnapshot,
     pub evidence: PolicyEvidence,
     pub decision: PolicyDecision,
 }
 
 impl PolicyEvaluation {
+    pub(crate) fn validate(&self) -> anyhow::Result<()> {
+        validate_identifier("policy id", self.policy_id.as_str())?;
+        self.principal.validate()?;
+        match &self.evidence {
+            PolicyEvidence::RefundAmountUsd { amount_cents } => {
+                ensure!(*amount_cents > 0, "refund amount must be greater than zero");
+            }
+            PolicyEvidence::EmployeeOnboarding { .. } => {}
+        }
+        self.decision.validate()
+    }
+
     pub(crate) fn from_storage(
         policy_id: String,
-        principal: String,
+        principal_json: &str,
         evidence_json: &str,
-        decision: &str,
-        reason: String,
-        approval_role: Option<String>,
+        decision_json: &str,
     ) -> anyhow::Result<Self> {
-        let evidence: PolicyEvidence =
-            serde_json::from_str(evidence_json).context("decode stored policy evidence")?;
-        match &evidence {
-            PolicyEvidence::RefundAmountUsd { amount_cents } => {
-                ensure!(
-                    *amount_cents > 0,
-                    "stored refund amount must be greater than zero"
-                );
-            }
-        }
-        Ok(Self {
+        let evaluation = Self {
             policy_id: PolicyId::new(policy_id)?,
-            principal: PrincipalId::new(principal)?,
-            evidence,
-            decision: PolicyDecision::from_storage(decision, reason, approval_role)?,
+            principal: serde_json::from_str(principal_json)
+                .context("decode stored principal snapshot")?,
+            evidence: serde_json::from_str(evidence_json)
+                .context("decode stored policy evidence")?,
+            decision: serde_json::from_str(decision_json)
+                .context("decode stored policy decision")?,
+        };
+        evaluation.validate()?;
+        Ok(evaluation)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EmploymentType {
+    Employee,
+    Contractor,
+}
+
+impl fmt::Display for EmploymentType {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::Employee => "employee",
+            Self::Contractor => "contractor",
         })
+    }
+}
+
+impl std::str::FromStr for EmploymentType {
+    type Err = anyhow::Error;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "employee" => Ok(Self::Employee),
+            "contractor" => Ok(Self::Contractor),
+            _ => anyhow::bail!("unknown employment type `{value}`"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccessLevel {
+    Standard,
+    Admin,
+}
+
+impl fmt::Display for AccessLevel {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::Standard => "standard",
+            Self::Admin => "admin",
+        })
+    }
+}
+
+impl std::str::FromStr for AccessLevel {
+    type Err = anyhow::Error;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "standard" => Ok(Self::Standard),
+            "admin" => Ok(Self::Admin),
+            _ => anyhow::bail!("unknown access level `{value}`"),
+        }
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RefundRequest {
-    principal: PrincipalId,
     amount_cents: u64,
 }
 
 impl RefundRequest {
-    /// Construct a typed refund policy request.
+    /// Construct typed refund evidence.
     ///
     /// # Errors
     ///
-    /// Returns an error when the principal is invalid or the amount is zero.
-    pub fn new(principal: impl Into<String>, amount_cents: u64) -> anyhow::Result<Self> {
+    /// Returns an error when the amount is zero.
+    pub fn new(amount_cents: u64) -> anyhow::Result<Self> {
         ensure!(amount_cents > 0, "refund amount must be greater than zero");
-        Ok(Self {
-            principal: PrincipalId::new(principal)?,
-            amount_cents,
-        })
+        Ok(Self { amount_cents })
     }
 }
 
-/// The single typed policy used by the customer-refund experiment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OnboardingRequest {
+    pub employment_type: EmploymentType,
+    pub requested_access: AccessLevel,
+}
+
 pub struct RefundPolicyV1;
 
 impl RefundPolicyV1 {
-    /// Evaluate the refund request before any durable runtime is opened.
+    /// Evaluate refund admission before routing or runtime creation.
     ///
     /// # Errors
     ///
-    /// Returns an error when the capability does not reference `refund_policy_v1`.
+    /// Returns an error when the capability references another policy.
     pub fn evaluate(
         capability: &Capability,
+        principal: &PrincipalSnapshot,
         request: &RefundRequest,
     ) -> anyhow::Result<PolicyEvaluation> {
-        let policy_id = capability
-            .policy
-            .as_ref()
-            .context("refund capability does not declare a policy")?;
-        ensure!(
-            policy_id.as_str() == REFUND_POLICY_V1,
-            "refund capability references unsupported policy `{policy_id}`"
-        );
-
-        let decision = match request.principal.as_str() {
-            "finance-manager" => PolicyDecision::Allow {
-                reason: "finance-manager may authorize refunds at any amount".into(),
-            },
-            "support-agent" if request.amount_cents <= REFUND_AUTO_APPROVAL_LIMIT_CENTS => {
-                PolicyDecision::Allow {
-                    reason: "support-agent refund is within the USD $10,000 automatic limit".into(),
-                }
+        ensure_policy(capability, REFUND_POLICY_V1)?;
+        let decision = if !principal.has_authority_for(&capability.id) {
+            PolicyDecision::Deny {
+                reason: "principal delegation does not authorize this capability".into(),
             }
-            "support-agent" => PolicyDecision::RequireApproval {
+        } else if principal.has_role("finance-manager") {
+            PolicyDecision::Allow {
+                reason: "finance-manager may authorize refunds at any amount".into(),
+                obligations: Vec::new(),
+            }
+        } else if principal.has_role("support-agent")
+            && request.amount_cents <= REFUND_AUTO_APPROVAL_LIMIT_CENTS
+        {
+            PolicyDecision::Allow {
+                reason: "support-agent refund is within the USD $10,000 automatic limit".into(),
+                obligations: Vec::new(),
+            }
+        } else if principal.has_role("support-agent") {
+            PolicyDecision::RequireApproval {
                 role: "finance-manager".into(),
                 reason: "support-agent refund exceeds the USD $10,000 automatic limit".into(),
-            },
-            _ => PolicyDecision::Deny {
-                reason: "principal is not authorized to request customer refunds".into(),
-            },
+            }
+        } else {
+            PolicyDecision::Deny {
+                reason: "principal lacks the support-agent or finance-manager role".into(),
+            }
         };
-
         Ok(PolicyEvaluation {
-            policy_id: policy_id.clone(),
-            principal: request.principal.clone(),
+            policy_id: capability.policy.clone(),
+            principal: principal.clone(),
             evidence: PolicyEvidence::RefundAmountUsd {
                 amount_cents: request.amount_cents,
             },
@@ -256,18 +337,66 @@ impl RefundPolicyV1 {
     }
 }
 
-fn validate_identifier(kind: &str, value: &str) -> anyhow::Result<()> {
-    ensure!(!value.is_empty(), "{kind} must not be empty");
-    ensure!(value.len() <= 128, "{kind} exceeds 128 bytes");
+pub struct OnboardingPolicyV1;
+
+impl OnboardingPolicyV1 {
+    /// Evaluate employee-onboarding admission and effect obligations.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the capability references another policy.
+    pub fn evaluate(
+        capability: &Capability,
+        principal: &PrincipalSnapshot,
+        request: &OnboardingRequest,
+    ) -> anyhow::Result<PolicyEvaluation> {
+        ensure_policy(capability, ONBOARDING_POLICY_V1)?;
+        let decision = if !principal.has_authority_for(&capability.id) {
+            PolicyDecision::Deny {
+                reason: "principal delegation does not authorize this capability".into(),
+            }
+        } else if !principal.has_role("hr-agent") {
+            PolicyDecision::Deny {
+                reason: "principal lacks the hr-agent role".into(),
+            }
+        } else if request.requested_access == AccessLevel::Admin {
+            PolicyDecision::RequireApproval {
+                role: "identity-admin".into(),
+                reason: "administrator access requires identity-admin approval".into(),
+            }
+        } else {
+            let obligations = if request.employment_type == EmploymentType::Contractor {
+                vec![Obligation::ForbidEffect {
+                    effect_id: "github_access".into(),
+                }]
+            } else {
+                Vec::new()
+            };
+            PolicyDecision::Allow {
+                reason: format!(
+                    "hr-agent may request standard {} onboarding",
+                    request.employment_type
+                ),
+                obligations,
+            }
+        };
+        Ok(PolicyEvaluation {
+            policy_id: capability.policy.clone(),
+            principal: principal.clone(),
+            evidence: PolicyEvidence::EmployeeOnboarding {
+                employment_type: request.employment_type,
+                requested_access: request.requested_access,
+            },
+            decision,
+        })
+    }
+}
+
+fn ensure_policy(capability: &Capability, expected: &str) -> anyhow::Result<()> {
     ensure!(
-        value.trim() == value,
-        "{kind} must not have outer whitespace"
-    );
-    ensure!(
-        value
-            .chars()
-            .all(|character| !character.is_control() && !character.is_whitespace()),
-        "{kind} must not contain whitespace or control characters"
+        capability.policy.as_str() == expected,
+        "capability references unsupported policy `{}`; expected `{expected}`",
+        capability.policy
     );
     Ok(())
 }
@@ -275,44 +404,100 @@ fn validate_identifier(kind: &str, value: &str) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::capability::CapabilityCatalog;
+    use crate::{
+        capability::CapabilityCatalog,
+        principal::{
+            AssuranceLevel, OrganizationId, Principal, PrincipalContext, PrincipalId,
+            PrincipalKind, Role,
+        },
+    };
 
-    fn refund_capability() -> Capability {
-        CapabilityCatalog::parse(include_str!(
+    fn principal(id: &str, role: &str) -> PrincipalContext {
+        PrincipalContext::new(
+            Principal {
+                id: PrincipalId::new(id).expect("principal"),
+                kind: PrincipalKind::Human,
+            },
+            OrganizationId::new("acme").expect("organization"),
+            [Role::new(role).expect("role")],
+            Vec::new(),
+            AssuranceLevel::Verified,
+        )
+        .expect("principal context")
+    }
+
+    #[test]
+    fn refund_policy_uses_roles_not_actor_names() {
+        let catalog = CapabilityCatalog::parse(include_str!(
             "../examples/customer-refund/capabilities.toml"
         ))
-        .expect("valid customer-refund catalog")
-        .capability("refund_customer")
-        .expect("refund capability")
-        .clone()
-    }
-
-    #[test]
-    fn allows_a_support_refund_at_the_limit() {
-        let request = RefundRequest::new("support-agent", REFUND_AUTO_APPROVAL_LIMIT_CENTS)
-            .expect("refund request");
-        let evaluation = RefundPolicyV1::evaluate(&refund_capability(), &request)
-            .expect("evaluate refund policy");
+        .expect("refund catalog");
+        let capability = catalog.capability("refund_customer").expect("capability");
+        let evaluation = RefundPolicyV1::evaluate(
+            capability,
+            &principal("alice", "support-agent"),
+            &RefundRequest::new(5_000).expect("request"),
+        )
+        .expect("evaluation");
 
         assert!(evaluation.decision.allows_execution());
+        assert_eq!(evaluation.principal.actor.id.as_str(), "alice");
     }
 
     #[test]
-    fn requires_finance_approval_for_a_large_support_refund() {
-        let request = RefundRequest::new("support-agent", 5_000_000).expect("refund request");
-        let evaluation = RefundPolicyV1::evaluate(&refund_capability(), &request)
-            .expect("evaluate refund policy");
+    fn refund_policy_denies_an_unscoped_agent_role() {
+        let catalog = CapabilityCatalog::parse(include_str!(
+            "../examples/customer-refund/capabilities.toml"
+        ))
+        .expect("refund catalog");
+        let capability = catalog.capability("refund_customer").expect("capability");
+        let agent = PrincipalContext::new(
+            Principal {
+                id: PrincipalId::new("refund-agent").expect("principal"),
+                kind: PrincipalKind::Agent,
+            },
+            OrganizationId::new("acme").expect("organization"),
+            [Role::new("support-agent").expect("role")],
+            Vec::new(),
+            AssuranceLevel::Strong,
+        )
+        .expect("agent");
 
-        assert_eq!(evaluation.decision.approval_role(), Some("finance-manager"));
-        assert!(!evaluation.decision.allows_execution());
-    }
-
-    #[test]
-    fn denies_an_unrecognized_principal() {
-        let request = RefundRequest::new("anonymous-agent", 5_000).expect("refund request");
-        let evaluation = RefundPolicyV1::evaluate(&refund_capability(), &request)
-            .expect("evaluate refund policy");
+        let evaluation = RefundPolicyV1::evaluate(
+            capability,
+            &agent,
+            &RefundRequest::new(5_000).expect("request"),
+        )
+        .expect("evaluation");
 
         assert!(matches!(evaluation.decision, PolicyDecision::Deny { .. }));
+        assert!(evaluation.decision.reason().contains("delegation"));
+    }
+
+    #[test]
+    fn contractor_policy_forbids_the_github_effect() {
+        let catalog = CapabilityCatalog::parse(include_str!(
+            "../examples/employee-onboarding/capabilities.toml"
+        ))
+        .expect("onboarding catalog");
+        let capability = catalog
+            .capability("employee_onboarding")
+            .expect("capability");
+        let evaluation = OnboardingPolicyV1::evaluate(
+            capability,
+            &principal("bob", "hr-agent"),
+            &OnboardingRequest {
+                employment_type: EmploymentType::Contractor,
+                requested_access: AccessLevel::Standard,
+            },
+        )
+        .expect("evaluation");
+
+        assert_eq!(
+            evaluation.decision.obligations(),
+            &[Obligation::ForbidEffect {
+                effect_id: "github_access".into()
+            }]
+        );
     }
 }

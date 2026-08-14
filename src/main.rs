@@ -3,13 +3,23 @@ use std::{net::SocketAddr, path::PathBuf, time::Duration};
 use anyhow::Context;
 use clap::{Parser, Subcommand};
 use mcphub_rs::{
-    capability::{CapabilityCatalog, CapabilityImplementation},
+    capability::CapabilityCatalog,
+    control_plane::admit,
     duroxide_runtime::DuroxideRuntime,
-    execution::{EffectStatus, Execution, ExecutionStatus, ExecutionStore},
+    execution::{EffectStatus, Execution, ExecutionBackend, ExecutionStatus, ExecutionStore},
     fixture,
     gateway::{MCP_PATH, UpstreamCommand, run_gateway},
-    policy::{PolicyDecision, RefundPolicyV1, RefundRequest},
+    implementation::AdapterBinding,
+    policy::{
+        AccessLevel, EmploymentType, OnboardingPolicyV1, OnboardingRequest, PolicyDecision,
+        PolicyEvaluation, RefundPolicyV1, RefundRequest,
+    },
+    principal::{
+        AssuranceLevel, OrganizationId, Principal, PrincipalContext, PrincipalId, PrincipalKind,
+        Role,
+    },
     probe,
+    routing::RoutingContext,
 };
 use rmcp::model::{CallToolRequestParams, CallToolResponse};
 use serde_json::json;
@@ -88,26 +98,35 @@ enum CapabilityCommand {
     },
 }
 
+#[derive(Debug, clap::Args)]
+struct ExecutionRunArguments {
+    capability: String,
+    #[arg(long)]
+    principal: String,
+    #[arg(long, required = true)]
+    role: Vec<String>,
+    #[arg(long, default_value = "acme")]
+    organization: String,
+    #[arg(long)]
+    amount_cents: Option<u64>,
+    #[arg(long, default_value = "us")]
+    region: String,
+    #[arg(long, default_value = "consumer")]
+    customer_type: String,
+    #[arg(long)]
+    employment_type: Option<String>,
+    #[arg(long, default_value = "standard")]
+    requested_access: String,
+    #[arg(long, default_value = "examples/customer-refund/capabilities.toml")]
+    definition: PathBuf,
+    #[arg(long, default_value = "capability-duroxide.sqlite3")]
+    runtime_database: PathBuf,
+}
+
 #[derive(Debug, Subcommand)]
 enum ExecutionCommand {
-    /// Record a deterministic successful run without invoking its MCP tools.
-    Simulate {
-        capability: String,
-        #[arg(long, default_value = "examples/customer-refund/capabilities.toml")]
-        definition: PathBuf,
-    },
-    /// Run durable Duroxide orchestration with deterministic MCP fixture activities.
-    Run {
-        capability: String,
-        #[arg(long)]
-        principal: String,
-        #[arg(long)]
-        amount_cents: u64,
-        #[arg(long, default_value = "examples/customer-refund/capabilities.toml")]
-        definition: PathBuf,
-        #[arg(long, default_value = "capability-duroxide.sqlite3")]
-        runtime_database: PathBuf,
-    },
+    /// Apply policy and routing, then run the selected deterministic fixture implementation.
+    Run(Box<ExecutionRunArguments>),
     /// List recorded capability executions.
     List,
     /// Show one execution and its effect timeline.
@@ -148,23 +167,42 @@ fn run_capability_command(command: CapabilityCommand) -> anyhow::Result<()> {
             }
             println!("\nCapabilities");
             for capability in &catalog.capabilities {
-                println!("- {}: {}", capability.id, capability.name);
+                println!(
+                    "- {}@{}: {}",
+                    capability.id, capability.version, capability.name
+                );
                 println!(
                     "  owner: {}",
                     capability.owner.as_deref().unwrap_or("unowned")
                 );
                 println!("  risk: {}", capability.risk);
-                println!(
-                    "  policy: {}",
-                    capability
-                        .policy
-                        .as_ref()
-                        .map_or("none", |policy| policy.as_str())
-                );
-                println!("  effects:");
+                println!("  policy: {}", capability.policy);
+                println!("  contract effects:");
                 for effect in &capability.effects {
-                    let CapabilityImplementation::McpTool { server, tool } = &effect.implementation;
-                    println!("    - {server}.{tool}: {}", effect.label);
+                    let qualifier = if effect.conditional {
+                        "conditional"
+                    } else {
+                        "required"
+                    };
+                    println!("    - {} ({qualifier}): {}", effect.id, effect.label);
+                }
+                println!("  implementations:");
+                for implementation in catalog.implementations_for(capability) {
+                    println!(
+                        "    - {} [priority {}] via {}",
+                        implementation.id, implementation.priority, implementation.adapter
+                    );
+                    for (key, values) in &implementation.eligibility.attributes {
+                        println!("      {key}: {}", values.join(", "));
+                    }
+                    for effect in &implementation.effects {
+                        println!(
+                            "      effect {}: {}.{}",
+                            effect.id,
+                            effect.binding.server(),
+                            effect.binding.tool()
+                        );
+                    }
                 }
             }
             Ok(())
@@ -178,66 +216,7 @@ async fn run_execution_command(
 ) -> anyhow::Result<()> {
     let mut store = ExecutionStore::open(database)?;
     match command {
-        ExecutionCommand::Simulate {
-            capability,
-            definition,
-        } => {
-            let catalog = CapabilityCatalog::load(&definition)?;
-            let capability = catalog.capability(&capability).with_context(|| {
-                format!(
-                    "capability `{capability}` is not defined in {}",
-                    definition.display()
-                )
-            })?;
-            let id = store.simulate(capability)?;
-            let execution = store
-                .get_execution(id.as_str())?
-                .context("simulated execution was not persisted")?;
-            print_execution(&execution);
-            println!("\nSimulation only: no MCP tool was invoked.");
-            Ok(())
-        }
-        ExecutionCommand::Run {
-            capability,
-            principal,
-            amount_cents,
-            definition,
-            runtime_database,
-        } => {
-            let catalog = CapabilityCatalog::load(&definition)?;
-            let capability = catalog.capability(&capability).with_context(|| {
-                format!(
-                    "capability `{capability}` is not defined in {}",
-                    definition.display()
-                )
-            })?;
-            let request = RefundRequest::new(principal, amount_cents)?;
-            let policy = RefundPolicyV1::evaluate(capability, &request)?;
-            let id = if policy.decision.allows_execution() {
-                let runtime = DuroxideRuntime::open(&runtime_database).await?;
-                runtime.run(&mut store, capability, &policy).await?
-            } else {
-                store.record_policy_decision(capability, &policy)?
-            };
-            let execution = store
-                .get_execution(id.as_str())?
-                .context("policy-gated execution was not persisted")?;
-            print_execution(&execution);
-            match policy.decision {
-                PolicyDecision::Allow { .. } => {
-                    println!(
-                        "\nPolicy allowed execution. Duroxide persisted the orchestration; activities used deterministic MCP fixtures, not external servers."
-                    );
-                }
-                PolicyDecision::RequireApproval { .. } => {
-                    println!("\nRuntime not started: approval is required before delegation.");
-                }
-                PolicyDecision::Deny { .. } => {
-                    println!("\nRuntime not started: policy denied the request.");
-                }
-            }
-            Ok(())
-        }
+        ExecutionCommand::Run(arguments) => run_capability_execution(&mut store, *arguments).await,
         ExecutionCommand::List => {
             let executions = store.list_executions()?;
             if executions.is_empty() {
@@ -247,10 +226,11 @@ async fn run_execution_command(
             println!("STATUS\tBACKEND\tCAPABILITY\tSTARTED\tID");
             for execution in executions {
                 println!(
-                    "{}\t{}\t{}\t{}\t{}",
+                    "{}\t{}\t{}@{}\t{}\t{}",
                     execution.status,
                     execution.backend,
                     execution.capability_id,
+                    execution.capability_version,
                     execution.started_at,
                     execution.id
                 );
@@ -267,26 +247,265 @@ async fn run_execution_command(
     }
 }
 
+async fn run_capability_execution(
+    store: &mut ExecutionStore,
+    arguments: ExecutionRunArguments,
+) -> anyhow::Result<()> {
+    let ExecutionRunArguments {
+        capability,
+        principal,
+        role,
+        organization,
+        amount_cents,
+        region,
+        customer_type,
+        employment_type,
+        requested_access,
+        definition,
+        runtime_database,
+    } = arguments;
+    let catalog = CapabilityCatalog::load(&definition)?;
+    let capability = catalog.capability(&capability).with_context(|| {
+        format!(
+            "capability `{capability}` is not defined in {}",
+            definition.display()
+        )
+    })?;
+    let principal = principal_context(&principal, &organization, role)?;
+    let (policy, routing_context) = policy_and_routing(
+        capability,
+        &principal,
+        amount_cents,
+        &region,
+        &customer_type,
+        employment_type.as_deref(),
+        &requested_access,
+        &organization,
+    )?;
+    let admission = admit(store, &catalog, capability, &policy, routing_context)?;
+    if let Some(implementation) = &admission.implementation {
+        match &implementation.adapter {
+            AdapterBinding::Duroxide { .. } => {
+                let runtime = match DuroxideRuntime::open(&runtime_database).await {
+                    Ok(runtime) => runtime,
+                    Err(error) => {
+                        store.fail_admission(
+                            &admission.execution_id,
+                            "runtime initialization failed",
+                        )?;
+                        return Err(error);
+                    }
+                };
+                runtime
+                    .run(store, &admission.execution_id, capability, implementation)
+                    .await?;
+            }
+            AdapterBinding::Simulated { .. } => {
+                simulate_implementation(
+                    store,
+                    &admission.execution_id,
+                    capability,
+                    implementation,
+                )?;
+            }
+            AdapterBinding::Mcp { .. } => {
+                store.fail_admission(
+                    &admission.execution_id,
+                    "direct MCP adapter is not implemented by this experiment",
+                )?;
+                anyhow::bail!(
+                    "direct MCP execution is outside this experiment; route was recorded"
+                );
+            }
+        }
+    }
+    let execution = store
+        .get_execution(admission.execution_id.as_str())?
+        .context("policy-gated execution was not persisted")?;
+    print_execution(&execution);
+    match (&policy.decision, execution.status) {
+        (PolicyDecision::Allow { .. }, ExecutionStatus::Completed) => {
+            println!(
+                "\nPolicy allowed execution, routing selected one implementation, and its adapter persisted deterministic fixture activities."
+            );
+        }
+        (PolicyDecision::Allow { .. }, ExecutionStatus::Failed) => {
+            println!("\nRuntime not started: routing failed closed.");
+        }
+        (PolicyDecision::RequireApproval { .. }, _) => {
+            println!("\nRuntime not started: approval is required before delegation.");
+        }
+        (PolicyDecision::Deny { .. }, _) => {
+            println!("\nRuntime not started: policy denied the request.");
+        }
+        (PolicyDecision::Allow { .. }, _) => {}
+    }
+    Ok(())
+}
+
+fn principal_context(
+    principal: &str,
+    organization: &str,
+    roles: Vec<String>,
+) -> anyhow::Result<PrincipalContext> {
+    PrincipalContext::new(
+        Principal {
+            id: PrincipalId::new(principal)?,
+            kind: PrincipalKind::Human,
+        },
+        OrganizationId::new(organization)?,
+        roles
+            .into_iter()
+            .map(Role::new)
+            .collect::<anyhow::Result<Vec<_>>>()?,
+        Vec::new(),
+        AssuranceLevel::Verified,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn policy_and_routing(
+    capability: &mcphub_rs::capability::Capability,
+    principal: &PrincipalContext,
+    amount_cents: Option<u64>,
+    region: &str,
+    customer_type: &str,
+    employment_type: Option<&str>,
+    requested_access: &str,
+    organization: &str,
+) -> anyhow::Result<(PolicyEvaluation, RoutingContext)> {
+    match capability.id.as_str() {
+        "refund_customer" => {
+            let amount_cents = amount_cents.context("refund_customer requires --amount-cents")?;
+            let policy = RefundPolicyV1::evaluate(
+                capability,
+                principal,
+                &RefundRequest::new(amount_cents)?,
+            )?;
+            let routing =
+                RoutingContext::from_pairs([("region", region), ("customer_type", customer_type)])?;
+            Ok((policy, routing))
+        }
+        "employee_onboarding" => {
+            let employment_type = employment_type
+                .context("employee_onboarding requires --employment-type")?
+                .parse::<EmploymentType>()?;
+            let requested_access = requested_access.parse::<AccessLevel>()?;
+            let policy = OnboardingPolicyV1::evaluate(
+                capability,
+                principal,
+                &OnboardingRequest {
+                    employment_type,
+                    requested_access,
+                },
+            )?;
+            let routing = RoutingContext::from_pairs([
+                ("employment_type", employment_type.to_string()),
+                ("organization", organization.to_owned()),
+            ])?;
+            Ok((policy, routing))
+        }
+        id => anyhow::bail!("no typed experiment policy is registered for `{id}`"),
+    }
+}
+
+fn simulate_implementation(
+    store: &mut ExecutionStore,
+    execution: &mcphub_rs::execution::ExecutionId,
+    capability: &mcphub_rs::capability::Capability,
+    implementation: &mcphub_rs::implementation::ImplementationBinding,
+) -> anyhow::Result<()> {
+    store.delegate_execution(
+        execution,
+        capability,
+        implementation,
+        &ExecutionBackend::Simulated,
+    )?;
+    for effect in &implementation.effects {
+        store.start_effect(execution, &effect.id)?;
+        store.complete_effect(execution, &effect.id)?;
+    }
+    store.complete_execution(execution)
+}
+
 fn print_execution(execution: &Execution) {
     println!("{} ({})", execution.capability_name, execution.id);
-    println!("Capability: {}", execution.capability_id);
+    println!(
+        "Capability: {}@{}",
+        execution.capability_id, execution.capability_version
+    );
     println!("Owner: {}", execution.owner.as_deref().unwrap_or("unowned"));
     println!("Risk: {}", execution.risk);
+    println!(
+        "Implementation: {}",
+        execution
+            .implementation_id
+            .as_ref()
+            .map_or("not-selected", |implementation| implementation.as_str())
+    );
     println!("Backend: {}", execution.backend);
     println!("Status: {}", execution.status);
     println!("Started: {}", execution.started_at);
     if let Some(completed_at) = &execution.completed_at {
         println!("Completed: {completed_at}");
     }
-    if let Some(policy) = &execution.policy {
-        println!("\nPolicy decision");
+    if let Some(principal) = &execution.principal {
+        println!("\nPrincipal");
+        println!("Actor: {} ({})", principal.actor.id, principal.actor.kind);
+        println!("Organization: {}", principal.organization);
+        println!(
+            "Roles: {}",
+            principal
+                .roles
+                .iter()
+                .map(Role::as_str)
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        println!("Assurance: {}", principal.assurance);
+        if principal.delegation_chain.is_empty() {
+            println!("Delegation: direct authority");
+        } else {
+            println!("Delegation:");
+            for delegation in &principal.delegation_chain {
+                println!(
+                    "  - {} -> {} [{}]",
+                    delegation.from,
+                    delegation.to,
+                    delegation
+                        .capabilities
+                        .iter()
+                        .map(mcphub_rs::capability::CapabilityId::as_str)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+            }
+        }
+    }
+    for decision in &execution.decisions {
+        let policy = &decision.evaluation;
+        println!("\nPolicy decision #{}", decision.sequence);
         println!("Policy: {}", policy.policy_id);
-        println!("Principal: {}", policy.principal);
         println!("Evidence: {}", policy.evidence);
         println!("Decision: {}", policy.decision);
         println!("Reason: {}", policy.decision.reason());
+        for obligation in policy.decision.obligations() {
+            println!("Obligation: {obligation}");
+        }
         if let Some(role) = policy.decision.approval_role() {
             println!("Required approval role: {role}");
+        }
+    }
+    if let Some(routing) = &execution.routing {
+        println!("\nRouting");
+        println!("Outcome: {}", routing.outcome);
+        println!("Reason: {}", routing.reason);
+        for candidate in &routing.candidates {
+            let marker = if candidate.eligible { "✓" } else { "×" };
+            println!(
+                "{marker} {} [priority {}] — {}",
+                candidate.implementation_id, candidate.priority, candidate.reason
+            );
         }
     }
     println!("\nTimeline");
