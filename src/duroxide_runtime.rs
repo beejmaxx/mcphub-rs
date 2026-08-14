@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     capability::Capability,
     execution::{ExecutionBackend, ExecutionId, ExecutionStore},
+    policy::PolicyEvaluation,
 };
 
 const ORCHESTRATION_NAME: &str = "CapabilityExecution";
@@ -86,13 +87,15 @@ impl DuroxideRuntime {
         &self,
         store: &mut ExecutionStore,
         capability: &Capability,
+        policy: &PolicyEvaluation,
     ) -> anyhow::Result<ExecutionId> {
         let instance_id = format!("cap-{}", uuid::Uuid::new_v4().simple());
-        let execution = store.start_execution_with_backend(
+        let execution = store.start_authorized_execution(
             capability,
             &ExecutionBackend::Duroxide {
                 instance_id: instance_id.clone(),
             },
+            policy,
         )?;
 
         let completed_effects = match self.execute(capability, &instance_id).await {
@@ -240,7 +243,11 @@ async fn execute_capability(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{capability::CapabilityCatalog, execution::ExecutionStatus};
+    use crate::{
+        capability::CapabilityCatalog,
+        execution::ExecutionStatus,
+        policy::{RefundPolicyV1, RefundRequest},
+    };
 
     #[tokio::test]
     async fn durably_executes_the_refund_fixture() {
@@ -256,9 +263,11 @@ mod tests {
             .await
             .expect("Duroxide runtime");
         let mut store = ExecutionStore::open_in_memory().expect("execution store");
+        let request = RefundRequest::new("support-agent", 5_000).expect("refund request");
+        let policy = RefundPolicyV1::evaluate(capability, &request).expect("policy evaluation");
 
         let id = runtime
-            .run(&mut store, capability)
+            .run(&mut store, capability, &policy)
             .await
             .expect("execute capability");
         let execution = store
@@ -269,8 +278,11 @@ mod tests {
         assert_eq!(execution.status, ExecutionStatus::Completed);
         let instance_id = match &execution.backend {
             ExecutionBackend::Duroxide { instance_id } => instance_id.clone(),
-            ExecutionBackend::Simulated => panic!("expected Duroxide backend"),
+            ExecutionBackend::NotStarted | ExecutionBackend::Simulated => {
+                panic!("expected Duroxide backend")
+            }
         };
+        assert_eq!(execution.policy, Some(policy));
         assert_eq!(execution.effects.len(), 3);
 
         drop(runtime);

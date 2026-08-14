@@ -5,6 +5,7 @@ pub mod duroxide_runtime;
 pub mod execution;
 pub mod fixture;
 pub mod gateway;
+pub mod policy;
 pub mod probe;
 mod stdio;
 

@@ -8,6 +8,7 @@ use mcphub_rs::{
     execution::{EffectStatus, Execution, ExecutionStatus, ExecutionStore},
     fixture,
     gateway::{MCP_PATH, UpstreamCommand, run_gateway},
+    policy::{PolicyDecision, RefundPolicyV1, RefundRequest},
     probe,
 };
 use rmcp::model::{CallToolRequestParams, CallToolResponse};
@@ -98,6 +99,10 @@ enum ExecutionCommand {
     /// Run durable Duroxide orchestration with deterministic MCP fixture activities.
     Run {
         capability: String,
+        #[arg(long)]
+        principal: String,
+        #[arg(long)]
+        amount_cents: u64,
         #[arg(long, default_value = "examples/customer-refund/capabilities.toml")]
         definition: PathBuf,
         #[arg(long, default_value = "capability-duroxide.sqlite3")]
@@ -149,6 +154,13 @@ fn run_capability_command(command: CapabilityCommand) -> anyhow::Result<()> {
                     capability.owner.as_deref().unwrap_or("unowned")
                 );
                 println!("  risk: {}", capability.risk);
+                println!(
+                    "  policy: {}",
+                    capability
+                        .policy
+                        .as_ref()
+                        .map_or("none", |policy| policy.as_str())
+                );
                 println!("  effects:");
                 for effect in &capability.effects {
                     let CapabilityImplementation::McpTool { server, tool } = &effect.implementation;
@@ -187,6 +199,8 @@ async fn run_execution_command(
         }
         ExecutionCommand::Run {
             capability,
+            principal,
+            amount_cents,
             definition,
             runtime_database,
         } => {
@@ -197,15 +211,31 @@ async fn run_execution_command(
                     definition.display()
                 )
             })?;
-            let runtime = DuroxideRuntime::open(&runtime_database).await?;
-            let id = runtime.run(&mut store, capability).await?;
+            let request = RefundRequest::new(principal, amount_cents)?;
+            let policy = RefundPolicyV1::evaluate(capability, &request)?;
+            let id = if policy.decision.allows_execution() {
+                let runtime = DuroxideRuntime::open(&runtime_database).await?;
+                runtime.run(&mut store, capability, &policy).await?
+            } else {
+                store.record_policy_decision(capability, &policy)?
+            };
             let execution = store
                 .get_execution(id.as_str())?
-                .context("Duroxide execution was not persisted")?;
+                .context("policy-gated execution was not persisted")?;
             print_execution(&execution);
-            println!(
-                "\nDuroxide persisted the orchestration; activities used deterministic MCP fixtures, not external servers."
-            );
+            match policy.decision {
+                PolicyDecision::Allow { .. } => {
+                    println!(
+                        "\nPolicy allowed execution. Duroxide persisted the orchestration; activities used deterministic MCP fixtures, not external servers."
+                    );
+                }
+                PolicyDecision::RequireApproval { .. } => {
+                    println!("\nRuntime not started: approval is required before delegation.");
+                }
+                PolicyDecision::Deny { .. } => {
+                    println!("\nRuntime not started: policy denied the request.");
+                }
+            }
             Ok(())
         }
         ExecutionCommand::List => {
@@ -247,6 +277,17 @@ fn print_execution(execution: &Execution) {
     println!("Started: {}", execution.started_at);
     if let Some(completed_at) = &execution.completed_at {
         println!("Completed: {completed_at}");
+    }
+    if let Some(policy) = &execution.policy {
+        println!("\nPolicy decision");
+        println!("Policy: {}", policy.policy_id);
+        println!("Principal: {}", policy.principal);
+        println!("Evidence: {}", policy.evidence);
+        println!("Decision: {}", policy.decision);
+        println!("Reason: {}", policy.decision.reason());
+        if let Some(role) = policy.decision.approval_role() {
+            println!("Required approval role: {role}");
+        }
     }
     println!("\nTimeline");
     for effect in &execution.effects {

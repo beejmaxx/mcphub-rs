@@ -28,16 +28,19 @@ fn run(arguments: &[&str]) -> anyhow::Result<String> {
 }
 
 #[test]
-fn simulates_lists_and_shows_a_customer_refund_execution() -> anyhow::Result<()> {
+fn compares_allowed_and_approval_gated_refunds() -> anyhow::Result<()> {
     let database = temporary_database("capability");
     let runtime_database = temporary_database("duroxide");
+    let blocked_runtime_database = temporary_database("blocked-duroxide");
     let database_arg = database.to_string_lossy().into_owned();
     let runtime_database_arg = runtime_database.to_string_lossy().into_owned();
+    let blocked_runtime_database_arg = blocked_runtime_database.to_string_lossy().into_owned();
 
     let inspect = run(&["capability", "inspect"])?;
     ensure!(inspect.contains("payment.refund"));
     ensure!(inspect.contains("crm.update_case"));
     ensure!(inspect.contains("notification.send_email"));
+    ensure!(inspect.contains("policy: refund_policy_v1"));
 
     let simulated = run(&[
         "execution",
@@ -74,17 +77,49 @@ fn simulates_lists_and_shows_a_customer_refund_execution() -> anyhow::Result<()>
         "execution",
         "run",
         "refund_customer",
+        "--principal",
+        "support-agent",
+        "--amount-cents",
+        "5000",
         "--database",
         &database_arg,
         "--runtime-database",
         &runtime_database_arg,
     ])?;
     ensure!(durable.contains("Backend: duroxide:cap-"));
+    ensure!(durable.contains("Decision: allow"));
+    ensure!(durable.contains("Evidence: refund amount USD $50.00"));
+    ensure!(durable.contains("Policy allowed execution."));
     ensure!(durable.contains("Duroxide persisted the orchestration"));
     ensure!(durable.contains("not external servers"));
 
+    let awaiting_approval = run(&[
+        "execution",
+        "run",
+        "refund_customer",
+        "--principal",
+        "support-agent",
+        "--amount-cents",
+        "5000000",
+        "--database",
+        &database_arg,
+        "--runtime-database",
+        &blocked_runtime_database_arg,
+    ])?;
+    ensure!(awaiting_approval.contains("Backend: not-started"));
+    ensure!(awaiting_approval.contains("Status: awaiting_approval"));
+    ensure!(awaiting_approval.contains("Decision: require_approval"));
+    ensure!(awaiting_approval.contains("Evidence: refund amount USD $50000.00"));
+    ensure!(awaiting_approval.contains("Required approval role: finance-manager"));
+    ensure!(awaiting_approval.contains("Runtime not started"));
+    ensure!(
+        !blocked_runtime_database.exists(),
+        "approval-gated request must not create a Duroxide database"
+    );
+
     let listed = run(&["execution", "list", "--database", &database_arg])?;
     ensure!(listed.contains("completed\tduroxide:cap-"));
+    ensure!(listed.contains("awaiting_approval\tnot-started\trefund_customer"));
     ensure!(listed.contains("\trefund_customer\t"));
 
     std::fs::remove_file(&database)

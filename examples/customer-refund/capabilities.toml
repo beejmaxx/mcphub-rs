@@ -16,6 +16,7 @@ name = "Refund Customer"
 description = "Refund a customer payment and record the customer-facing effects"
 owner = "customer-operations"
 risk = "high"
+policy = "refund_policy_v1"
 
 [[capability.effect]]
 id = "refund_payment"

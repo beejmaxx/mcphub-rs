@@ -23,9 +23,12 @@ CapabilityImplementation::McpTool { server, tool }
 ```
 
 An `Execution` snapshots that business metadata, records the status of each
-effect in SQLite, and identifies its execution backend. Duroxide-backed records
-also store the durable Duroxide instance ID. The snapshot is intentional: a
-later catalog edit must not rewrite what an earlier execution meant.
+effect in SQLite, and identifies its execution backend. Policy-gated records
+also snapshot the principal, typed request evidence, decision, reason, and
+required approver. Duroxide-backed records store its durable instance ID; an
+approval-gated record explicitly has no runtime backend. The snapshot is
+intentional: a later catalog or policy edit must not rewrite what an earlier
+request meant.
 
 ```text
 Capability
@@ -46,19 +49,28 @@ The `execution simulate` command never invokes an MCP tool. It records a
 successful timeline so the shape can be evaluated before execution machinery
 is justified.
 
-The `execution run` command is the first runtime comparison. Duroxide owns the
-durable orchestration and ordered activity history in a separate SQLite
-database. The capability layer stores business identity, risk, bindings, the
-external instance ID, and a projected effect timeline. The activities are
-deterministic MCP fixtures: they validate and return their declared bindings,
-but do not contact an MCP gateway or server.
+The `execution run` command first evaluates the typed `refund_policy_v1` rule.
+A USD $50 support-agent refund is allowed and delegated to Duroxide. A USD
+$50,000 request is recorded as `awaiting_approval` for a `finance-manager`, and
+the Duroxide database is never opened. Policy denial is also modeled, but no
+approval lifecycle is implemented.
+
+For allowed requests, Duroxide owns the durable orchestration and ordered
+activity history in a separate SQLite database. The capability layer stores
+business identity, risk, bindings, the policy decision, external instance ID,
+and projected effect timeline. The activities are deterministic MCP fixtures:
+they validate and return their declared bindings, but do not contact an MCP
+gateway or server.
 
 ## Try it
 
 ```console
 cargo run -- capability inspect
 cargo run -- execution simulate refund_customer
-cargo run -- execution run refund_customer
+cargo run -- execution run refund_customer \
+  --principal support-agent --amount-cents 5000
+cargo run -- execution run refund_customer \
+  --principal support-agent --amount-cents 5000000
 cargo run -- execution list
 cargo run -- execution show EXECUTION_ID
 ```
@@ -81,6 +93,21 @@ control that raw MCP tools and a workflow execution ID do not naturally own:
 
 The experiment should stop if its model merely duplicates a workflow
 definition, or if callers consistently need only the underlying MCP tools.
+
+## Policy experiment boundary
+
+`refund_policy_v1` is ordinary typed Rust code, not a general policy engine or
+configuration language. It makes exactly three decisions:
+
+- a `support-agent` refund at or below USD $10,000 is allowed;
+- a larger `support-agent` refund requires `finance-manager` approval;
+- an unrecognized principal is denied.
+
+The policy is evaluated before any runtime is opened. Duroxide defensively
+requires an `Allow` decision when an execution is created. The experiment does
+not authenticate the principal, collect approval, resume an approved request,
+execute a real refund, or claim that these rules are production financial
+controls.
 
 ## Initial comparison with execution runtimes
 
@@ -118,8 +145,15 @@ during some single-execution tests. The executions complete successfully, but
 that behavior is part of the experiment's evidence rather than something this
 repository should conceal with another round of gateway-style hardening.
 
-This does not yet prove the capability layer is valuable. The next question is
-whether owner/risk/business-effect context improves one concrete operator or
-policy decision when compared with Duroxide's native history. External MCP
-invocation is intentionally deferred until that question has a compelling
-answer. Do not add a workflow DSL to make the comparison look favorable.
+## Evidence from the policy gate
+
+This experiment demonstrates one distinction from native workflow history: the
+system can decide that a business request must not become a workflow execution,
+while retaining an audit record explaining who requested what, which policy
+decided, why it stopped, and who must approve it. Duroxide has no instance for
+that request because the decision happens above the runtime.
+
+That is positive evidence for the capability boundary, not yet evidence of a
+product. The remaining question is whether real operators or policy owners need
+this cross-runtime record enough to justify a separate system. External MCP
+invocation, a generic policy engine, and an approval workflow remain deferred.

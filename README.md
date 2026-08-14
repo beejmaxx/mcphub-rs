@@ -29,13 +29,17 @@ and execution history belong above MCP tools.
 The experiment adds `Capability` and `Execution` domain objects, SQLite-backed
 execution records, and one fake customer-refund scenario spanning payment, CRM,
 and notification MCP tool bindings. It can either simulate effects or run them
-as fixture activities in a real Duroxide orchestration. Neither path invokes an
-external MCP server, and the repository contains no workflow control language.
+as fixture activities in a real Duroxide orchestration. A typed refund policy
+runs before Duroxide: small support refunds proceed, while refunds over USD
+$10,000 are persisted as awaiting finance approval without starting a runtime.
+No path invokes an external MCP server, and the repository contains no workflow
+or policy language.
 
 ```console
 cargo run -- capability inspect
 cargo run -- execution simulate refund_customer
-cargo run -- execution run refund_customer
+cargo run -- execution run refund_customer --principal support-agent --amount-cents 5000
+cargo run -- execution run refund_customer --principal support-agent --amount-cents 5000000
 cargo run -- execution list
 ```
 

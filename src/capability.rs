@@ -5,6 +5,8 @@ use std::{collections::HashSet, fmt, path::Path, str::FromStr};
 use anyhow::{Context, ensure};
 use serde::{Deserialize, Deserializer, Serialize};
 
+use crate::policy::PolicyId;
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct CapabilityId(String);
@@ -200,6 +202,7 @@ pub struct Capability {
     pub description: String,
     pub owner: Option<String>,
     pub risk: RiskLevel,
+    pub policy: Option<PolicyId>,
     #[serde(default, rename = "effect")]
     pub effects: Vec<CapabilityEffect>,
 }
@@ -270,6 +273,9 @@ impl CapabilityCatalog {
             validate_text("capability description", &capability.description)?;
             if let Some(owner) = &capability.owner {
                 validate_text("capability owner", owner)?;
+            }
+            if let Some(policy) = &capability.policy {
+                validate_identifier("policy id", policy.as_str())?;
             }
             ensure!(
                 capability_ids.insert(capability.id.as_str()),
@@ -344,6 +350,10 @@ mod tests {
             .expect("refund capability");
         assert_eq!(capability.effects.len(), 3);
         assert_eq!(capability.risk, RiskLevel::High);
+        assert_eq!(
+            capability.policy.as_ref().map(PolicyId::as_str),
+            Some("refund_policy_v1")
+        );
 
         let encoded = toml::to_string(&catalog).expect("serialize capability catalog");
         assert_eq!(
