@@ -1,7 +1,7 @@
 # mcphub-rs
 
-> Working title. The project should adopt a distinct product name before its
-> first tagged release.
+> Working repository name. The gateway baseline keeps this name; the strategic
+> experiment above it is described neutrally as a capability runtime.
 
 `mcphub-rs` is a Rust-native gateway for composing multiple Model
 Context Protocol (MCP) servers behind a small, secure, observable HTTP surface.
@@ -16,8 +16,31 @@ The v0.0 proof of concept is runnable. It supervises one in-repo stdio MCP
 fixture and re-exposes its tool catalog through modern Streamable HTTP at
 `http://127.0.0.1:3737/mcp/s/fixture`.
 
+The correct gateway primitive is frozen at `v0.0.1-poc-mcp-gateway`. Work after
+that tag tests a separate question: whether richer business-capability identity
+and execution history belong above MCP tools.
+
 - [Architecture and product design](docs/design.md)
 - [Implementation roadmap](ROADMAP.md)
+- [Capability runtime experiment](docs/capability-experiment.md)
+
+## Capability experiment
+
+The experiment adds `Capability` and `Execution` domain objects, SQLite-backed
+execution records, and one fake customer-refund scenario spanning payment, CRM,
+and notification MCP tool bindings. It can either simulate effects or run them
+as fixture activities in a real Duroxide orchestration. Neither path invokes an
+external MCP server, and the repository contains no workflow control language.
+
+```console
+cargo run -- capability inspect
+cargo run -- execution simulate refund_customer
+cargo run -- execution run refund_customer
+cargo run -- execution list
+```
+
+See [the experiment note](docs/capability-experiment.md) for its boundary and
+evaluation criteria.
 
 ## Run the proof of concept
 
@@ -42,9 +65,15 @@ Run the complete local verification suite with:
 cargo fmt --all --check
 cargo clippy --locked --all-targets --all-features -- -D warnings
 cargo test --locked --all-targets --all-features
-cargo audit --deny warnings
+cargo tree --locked --all-features --target all -i rsa
+cargo audit --deny warnings --ignore RUSTSEC-2023-0071
 cargo deny --all-features check
 ```
+
+The empty `cargo tree` result is a guard for the audit exception. Duroxide's
+SQLx dependency records an optional MySQL/RSA package in `Cargo.lock`, but that
+package is not reachable in any target's build graph. CI fails if it becomes
+reachable before applying the lockfile-only RustSec exception.
 
 ## What this slice proves
 

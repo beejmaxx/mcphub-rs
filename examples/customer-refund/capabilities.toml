@@ -1,0 +1,39 @@
+[[server]]
+id = "payment"
+name = "payment-mcp"
+
+[[server]]
+id = "crm"
+name = "crm-mcp"
+
+[[server]]
+id = "notification"
+name = "notification-mcp"
+
+[[capability]]
+id = "refund_customer"
+name = "Refund Customer"
+description = "Refund a customer payment and record the customer-facing effects"
+owner = "customer-operations"
+risk = "high"
+
+[[capability.effect]]
+id = "refund_payment"
+label = "Refund payment"
+protocol = "mcp"
+server = "payment"
+tool = "refund"
+
+[[capability.effect]]
+id = "update_case"
+label = "Update CRM case"
+protocol = "mcp"
+server = "crm"
+tool = "update_case"
+
+[[capability.effect]]
+id = "notify_customer"
+label = "Send refund confirmation"
+protocol = "mcp"
+server = "notification"
+tool = "send_email"
