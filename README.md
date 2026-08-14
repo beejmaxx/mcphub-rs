@@ -28,12 +28,14 @@ and execution history belong above MCP tools.
 
 The experiment adds `Capability` and `Execution` domain objects, SQLite-backed
 execution records, and one fake customer-refund scenario spanning payment, CRM,
-and notification MCP tool bindings. It deliberately simulates effects instead
-of invoking tools and contains no workflow control language.
+and notification MCP tool bindings. It can either simulate effects or run them
+as fixture activities in a real Duroxide orchestration. Neither path invokes an
+external MCP server, and the repository contains no workflow control language.
 
 ```console
 cargo run -- capability inspect
 cargo run -- execution simulate refund_customer
+cargo run -- execution run refund_customer
 cargo run -- execution list
 ```
 
@@ -63,9 +65,15 @@ Run the complete local verification suite with:
 cargo fmt --all --check
 cargo clippy --locked --all-targets --all-features -- -D warnings
 cargo test --locked --all-targets --all-features
-cargo audit --deny warnings
+cargo tree --locked --all-features --target all -i rsa
+cargo audit --deny warnings --ignore RUSTSEC-2023-0071
 cargo deny --all-features check
 ```
+
+The empty `cargo tree` result is a guard for the audit exception. Duroxide's
+SQLx dependency records an optional MySQL/RSA package in `Cargo.lock`, but that
+package is not reachable in any target's build graph. CI fails if it becomes
+reachable before applying the lockfile-only RustSec exception.
 
 ## What this slice proves
 

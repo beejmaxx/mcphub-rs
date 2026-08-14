@@ -22,9 +22,10 @@ implementation:
 CapabilityImplementation::McpTool { server, tool }
 ```
 
-An `Execution` snapshots that business metadata and records the status of each
-effect in SQLite. The snapshot is intentional: a later catalog edit must not
-rewrite what an earlier execution meant.
+An `Execution` snapshots that business metadata, records the status of each
+effect in SQLite, and identifies its execution backend. Duroxide-backed records
+also store the durable Duroxide instance ID. The snapshot is intentional: a
+later catalog edit must not rewrite what an earlier execution meant.
 
 ```text
 Capability
@@ -45,18 +46,27 @@ The `execution simulate` command never invokes an MCP tool. It records a
 successful timeline so the shape can be evaluated before execution machinery
 is justified.
 
+The `execution run` command is the first runtime comparison. Duroxide owns the
+durable orchestration and ordered activity history in a separate SQLite
+database. The capability layer stores business identity, risk, bindings, the
+external instance ID, and a projected effect timeline. The activities are
+deterministic MCP fixtures: they validate and return their declared bindings,
+but do not contact an MCP gateway or server.
+
 ## Try it
 
 ```console
 cargo run -- capability inspect
 cargo run -- execution simulate refund_customer
+cargo run -- execution run refund_customer
 cargo run -- execution list
 cargo run -- execution show EXECUTION_ID
 ```
 
 The default catalog is
 `examples/customer-refund/capabilities.toml`; the default database is
-`capability-experiment.sqlite3`. Both paths can be overridden.
+`capability-experiment.sqlite3`. Duroxide history defaults to
+`capability-duroxide.sqlite3`. All paths can be overridden.
 
 ## Evaluation criteria
 
@@ -89,9 +99,27 @@ capability object earns its place only if it stays implementation-independent
 and provides materially useful identity, risk, policy, or audit semantics
 across raw MCP tools and multiple orchestration runtimes.
 
-## Next evidence, not next features
+## First evidence from Duroxide
 
-Run the refund case in one existing runtime and store its external execution ID
-on this `Execution`. Then ask whether the capability view helps an operator or
-policy decision that the runtime's native view cannot answer. Do not add a
-workflow DSL to make the comparison look favorable.
+The adapter confirms a clean ownership boundary is possible: Duroxide can own
+execution mechanics while `Execution` retains a runtime-independent business
+identity and links to Duroxide's instance. It also adds a substantial SQLx-based
+dependency footprint beside the gateway's existing SQLite client and forces
+`rusqlite` from 0.38 to 0.32.1 so both clients can link the same
+`libsqlite3-sys` release. The current crate metadata also locks SQLx's optional
+MySQL/RSA branch, which carries an unfixed RustSec advisory even though the
+branch is absent from all resolved build graphs. CI explicitly proves it
+remains unreachable before applying the lockfile-only exception. These costs
+are useful evidence against embedding a runtime without a clear product
+benefit.
+
+The current Duroxide SQLite provider also emits retryable database-lock warnings
+during some single-execution tests. The executions complete successfully, but
+that behavior is part of the experiment's evidence rather than something this
+repository should conceal with another round of gateway-style hardening.
+
+This does not yet prove the capability layer is valuable. The next question is
+whether owner/risk/business-effect context improves one concrete operator or
+policy decision when compared with Duroxide's native history. External MCP
+invocation is intentionally deferred until that question has a compelling
+answer. Do not add a workflow DSL to make the comparison look favorable.

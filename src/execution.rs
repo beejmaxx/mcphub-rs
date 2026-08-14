@@ -60,6 +60,44 @@ pub enum EffectStatus {
     Failed,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExecutionBackend {
+    Simulated,
+    Duroxide { instance_id: String },
+}
+
+impl ExecutionBackend {
+    fn storage_parts(&self) -> (&'static str, Option<&str>) {
+        match self {
+            Self::Simulated => ("simulated", None),
+            Self::Duroxide { instance_id } => ("duroxide", Some(instance_id)),
+        }
+    }
+
+    fn from_storage(kind: &str, execution_id: Option<String>) -> anyhow::Result<Self> {
+        match (kind, execution_id) {
+            ("simulated", None) => Ok(Self::Simulated),
+            ("duroxide", Some(instance_id)) if !instance_id.is_empty() => {
+                Ok(Self::Duroxide { instance_id })
+            }
+            ("simulated", Some(_)) => {
+                anyhow::bail!("simulated execution unexpectedly has a backend execution id")
+            }
+            ("duroxide", None) => anyhow::bail!("Duroxide execution is missing its instance id"),
+            (kind, _) => anyhow::bail!("unknown execution backend `{kind}`"),
+        }
+    }
+}
+
+impl fmt::Display for ExecutionBackend {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Simulated => formatter.write_str("simulated"),
+            Self::Duroxide { instance_id } => write!(formatter, "duroxide:{instance_id}"),
+        }
+    }
+}
+
 impl fmt::Display for EffectStatus {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(match self {
@@ -106,9 +144,11 @@ pub struct Execution {
     pub description: String,
     pub owner: Option<String>,
     pub risk: RiskLevel,
+    pub backend: ExecutionBackend,
     pub status: ExecutionStatus,
     pub started_at: String,
     pub completed_at: Option<String>,
+    pub error: Option<String>,
     pub effects: Vec<ExecutionEffect>,
 }
 
@@ -117,6 +157,7 @@ pub struct ExecutionSummary {
     pub id: ExecutionId,
     pub capability_id: CapabilityId,
     pub capability_name: String,
+    pub backend: ExecutionBackend,
     pub status: ExecutionStatus,
     pub started_at: String,
 }
@@ -151,9 +192,15 @@ impl ExecutionStore {
             .busy_timeout(Duration::from_secs(2))
             .context("configure SQLite busy timeout")?;
         connection
-            .execute_batch(
-                r"
-                PRAGMA foreign_keys = ON;
+            .execute_batch("PRAGMA foreign_keys = ON;")
+            .context("enable SQLite foreign keys")?;
+        let schema_version: i64 = connection
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .context("read execution database schema version")?;
+        match schema_version {
+            0 => connection
+                .execute_batch(
+                    r"
                 CREATE TABLE IF NOT EXISTS executions (
                     id TEXT PRIMARY KEY,
                     capability_id TEXT NOT NULL,
@@ -161,9 +208,16 @@ impl ExecutionStore {
                     description TEXT NOT NULL,
                     owner TEXT,
                     risk TEXT NOT NULL,
+                    backend TEXT NOT NULL CHECK (backend IN ('simulated', 'duroxide')),
+                    backend_execution_id TEXT,
                     status TEXT NOT NULL CHECK (status IN ('running', 'completed', 'failed')),
                     started_at TEXT NOT NULL,
-                    completed_at TEXT
+                    completed_at TEXT,
+                    error TEXT,
+                    CHECK (
+                        (backend = 'simulated' AND backend_execution_id IS NULL)
+                        OR (backend = 'duroxide' AND backend_execution_id IS NOT NULL)
+                    )
                 );
                 CREATE TABLE IF NOT EXISTS execution_effects (
                     execution_id TEXT NOT NULL REFERENCES executions(id) ON DELETE CASCADE,
@@ -181,10 +235,28 @@ impl ExecutionStore {
                 );
                 CREATE INDEX IF NOT EXISTS executions_started_at
                     ON executions(started_at DESC, id DESC);
-                PRAGMA user_version = 1;
+                PRAGMA user_version = 2;
                 ",
-            )
-            .context("initialize execution database")?;
+                )
+                .context("initialize execution database")?,
+            1 => connection
+                .execute_batch(
+                    r"
+                    BEGIN IMMEDIATE;
+                    ALTER TABLE executions
+                        ADD COLUMN backend TEXT NOT NULL DEFAULT 'simulated';
+                    ALTER TABLE executions ADD COLUMN backend_execution_id TEXT;
+                    ALTER TABLE executions ADD COLUMN error TEXT;
+                    PRAGMA user_version = 2;
+                    COMMIT;
+                    ",
+                )
+                .context("migrate execution database from schema 1 to 2")?,
+            2 => {}
+            version => anyhow::bail!(
+                "execution database schema {version} is newer than supported schema 2"
+            ),
+        }
         Ok(Self { connection })
     }
 
@@ -194,8 +266,22 @@ impl ExecutionStore {
     ///
     /// Returns an error when the execution cannot be written transactionally.
     pub fn start_execution(&mut self, capability: &Capability) -> anyhow::Result<ExecutionId> {
+        self.start_execution_with_backend(capability, &ExecutionBackend::Simulated)
+    }
+
+    /// Persist a running execution and its external runtime identity.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the execution cannot be written transactionally.
+    pub fn start_execution_with_backend(
+        &mut self,
+        capability: &Capability,
+        backend: &ExecutionBackend,
+    ) -> anyhow::Result<ExecutionId> {
         let id = ExecutionId(format!("exec_{}", uuid::Uuid::new_v4().simple()));
         let started_at = now_timestamp();
+        let (backend_kind, backend_execution_id) = backend.storage_parts();
         let transaction = self
             .connection
             .transaction()
@@ -204,8 +290,9 @@ impl ExecutionStore {
             .execute(
                 r"
                 INSERT INTO executions (
-                    id, capability_id, capability_name, description, owner, risk, status, started_at
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'running', ?7)
+                    id, capability_id, capability_name, description, owner, risk,
+                    backend, backend_execution_id, status, started_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'running', ?9)
                 ",
                 params![
                     id.as_str(),
@@ -214,6 +301,8 @@ impl ExecutionStore {
                     capability.description,
                     capability.owner,
                     capability.risk.to_string(),
+                    backend_kind,
+                    backend_execution_id,
                     started_at,
                 ],
             )
@@ -240,6 +329,33 @@ impl ExecutionStore {
         }
         transaction.commit().context("commit new execution")?;
         Ok(id)
+    }
+
+    /// Mark a running execution as failed with a bounded operator-safe message.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the message is invalid, the execution is not running, or the update
+    /// cannot be persisted.
+    pub fn fail_execution(&self, execution: &ExecutionId, error: &str) -> anyhow::Result<()> {
+        ensure!(
+            !error.trim().is_empty(),
+            "execution error must not be empty"
+        );
+        ensure!(error.len() <= 1024, "execution error exceeds 1024 bytes");
+        let changed = self
+            .connection
+            .execute(
+                r"
+                UPDATE executions
+                SET status = 'failed', completed_at = ?2, error = ?3
+                WHERE id = ?1 AND status = 'running'
+                ",
+                params![execution.as_str(), now_timestamp(), error],
+            )
+            .context("fail execution")?;
+        ensure!(changed == 1, "execution is not running");
+        Ok(())
     }
 
     /// Move one pending effect to running.
@@ -340,7 +456,8 @@ impl ExecutionStore {
             .connection
             .prepare(
                 r"
-                SELECT id, capability_id, capability_name, status, started_at
+                SELECT id, capability_id, capability_name, backend,
+                       backend_execution_id, status, started_at
                 FROM executions
                 ORDER BY started_at DESC, id DESC
                 ",
@@ -353,18 +470,28 @@ impl ExecutionStore {
                     row.get::<_, String>(1)?,
                     row.get::<_, String>(2)?,
                     row.get::<_, String>(3)?,
-                    row.get::<_, String>(4)?,
+                    row.get::<_, Option<String>>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, String>(6)?,
                 ))
             })
             .context("query executions")?;
 
         rows.map(|row| {
-            let (id, capability_id, capability_name, status, started_at) =
-                row.context("read execution summary")?;
+            let (
+                id,
+                capability_id,
+                capability_name,
+                backend,
+                backend_execution_id,
+                status,
+                started_at,
+            ) = row.context("read execution summary")?;
             Ok(ExecutionSummary {
                 id: ExecutionId(id),
                 capability_id: CapabilityId::new(capability_id)?,
                 capability_name,
+                backend: ExecutionBackend::from_storage(&backend, backend_execution_id)?,
                 status: status.parse()?,
                 started_at,
             })
@@ -382,8 +509,8 @@ impl ExecutionStore {
             .connection
             .query_row(
                 r"
-                SELECT capability_id, capability_name, description, owner, risk, status,
-                       started_at, completed_at
+                SELECT capability_id, capability_name, description, owner, risk, backend,
+                       backend_execution_id, status, started_at, completed_at, error
                 FROM executions
                 WHERE id = ?1
                 ",
@@ -396,8 +523,11 @@ impl ExecutionStore {
                         row.get::<_, Option<String>>(3)?,
                         row.get::<_, String>(4)?,
                         row.get::<_, String>(5)?,
-                        row.get::<_, String>(6)?,
-                        row.get::<_, Option<String>>(7)?,
+                        row.get::<_, Option<String>>(6)?,
+                        row.get::<_, String>(7)?,
+                        row.get::<_, String>(8)?,
+                        row.get::<_, Option<String>>(9)?,
+                        row.get::<_, Option<String>>(10)?,
                     ))
                 },
             )
@@ -409,9 +539,12 @@ impl ExecutionStore {
             description,
             owner,
             risk,
+            backend,
+            backend_execution_id,
             status,
             started_at,
             completed_at,
+            error,
         )) = header
         else {
             return Ok(None);
@@ -424,9 +557,11 @@ impl ExecutionStore {
             description,
             owner,
             risk: risk.parse()?,
+            backend: ExecutionBackend::from_storage(&backend, backend_execution_id)?,
             status: status.parse()?,
             started_at,
             completed_at,
+            error,
             effects: self.load_effects(id)?,
         }))
     }
@@ -509,6 +644,8 @@ mod tests {
             .expect("load execution")
             .expect("execution exists");
         assert_eq!(execution.status, ExecutionStatus::Completed);
+        assert_eq!(execution.backend, ExecutionBackend::Simulated);
+        assert_eq!(execution.error, None);
         assert_eq!(execution.effects.len(), 3);
         assert!(
             execution
@@ -530,5 +667,53 @@ mod tests {
             .complete_execution(&id)
             .expect_err("pending effects must prevent completion");
         assert!(error.to_string().contains("incomplete effects"));
+    }
+
+    #[test]
+    fn migrates_the_original_experiment_schema() {
+        let connection = Connection::open_in_memory().expect("in-memory SQLite");
+        connection
+            .execute_batch(
+                r"
+                CREATE TABLE executions (
+                    id TEXT PRIMARY KEY,
+                    capability_id TEXT NOT NULL,
+                    capability_name TEXT NOT NULL,
+                    description TEXT NOT NULL,
+                    owner TEXT,
+                    risk TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    started_at TEXT NOT NULL,
+                    completed_at TEXT
+                );
+                CREATE TABLE execution_effects (
+                    execution_id TEXT NOT NULL REFERENCES executions(id) ON DELETE CASCADE,
+                    ordinal INTEGER NOT NULL,
+                    effect_id TEXT NOT NULL,
+                    label TEXT NOT NULL,
+                    server_id TEXT NOT NULL,
+                    tool_name TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    started_at TEXT,
+                    completed_at TEXT,
+                    error TEXT,
+                    PRIMARY KEY (execution_id, effect_id),
+                    UNIQUE (execution_id, ordinal)
+                );
+                PRAGMA user_version = 1;
+                ",
+            )
+            .expect("create schema 1");
+
+        let mut store = ExecutionStore::initialize(connection).expect("migrate schema");
+        let id = store
+            .simulate(&refund_capability())
+            .expect("write migrated store");
+        let execution = store
+            .get_execution(id.as_str())
+            .expect("read migrated store")
+            .expect("execution exists");
+
+        assert_eq!(execution.backend, ExecutionBackend::Simulated);
     }
 }

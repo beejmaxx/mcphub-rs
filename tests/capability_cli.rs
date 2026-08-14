@@ -2,14 +2,14 @@ use std::{path::PathBuf, process::Command, time::SystemTime};
 
 use anyhow::{Context, ensure};
 
-fn temporary_database() -> PathBuf {
+fn temporary_database(label: &str) -> PathBuf {
     let timestamp = SystemTime::UNIX_EPOCH
         .elapsed()
         .expect("system clock after Unix epoch")
         .as_nanos();
     std::env::temp_dir().join(format!(
-        "mcphub-rs-capability-{}-{timestamp}.sqlite3",
-        std::process::id()
+        "mcphub-rs-{label}-{}-{timestamp}.sqlite3",
+        std::process::id(),
     ))
 }
 
@@ -29,8 +29,10 @@ fn run(arguments: &[&str]) -> anyhow::Result<String> {
 
 #[test]
 fn simulates_lists_and_shows_a_customer_refund_execution() -> anyhow::Result<()> {
-    let database = temporary_database();
+    let database = temporary_database("capability");
+    let runtime_database = temporary_database("duroxide");
     let database_arg = database.to_string_lossy().into_owned();
+    let runtime_database_arg = runtime_database.to_string_lossy().into_owned();
 
     let inspect = run(&["capability", "inspect"])?;
     ensure!(inspect.contains("payment.refund"));
@@ -45,6 +47,7 @@ fn simulates_lists_and_shows_a_customer_refund_execution() -> anyhow::Result<()>
         &database_arg,
     ])?;
     ensure!(simulated.contains("Simulation only: no MCP tool was invoked."));
+    ensure!(simulated.contains("Backend: simulated"));
     ensure!(simulated.contains("✓ payment.refund — Refund payment"));
 
     let first_line = simulated.lines().next().context("execution title")?;
@@ -55,7 +58,7 @@ fn simulates_lists_and_shows_a_customer_refund_execution() -> anyhow::Result<()>
 
     let listed = run(&["execution", "list", "--database", &database_arg])?;
     ensure!(listed.contains(execution_id));
-    ensure!(listed.contains("completed\trefund_customer"));
+    ensure!(listed.contains("completed\tsimulated\trefund_customer"));
 
     let shown = run(&[
         "execution",
@@ -67,7 +70,37 @@ fn simulates_lists_and_shows_a_customer_refund_execution() -> anyhow::Result<()>
     ensure!(shown.contains("✓ crm.update_case — Update CRM case"));
     ensure!(shown.contains("✓ notification.send_email — Send refund confirmation"));
 
+    let durable = run(&[
+        "execution",
+        "run",
+        "refund_customer",
+        "--database",
+        &database_arg,
+        "--runtime-database",
+        &runtime_database_arg,
+    ])?;
+    ensure!(durable.contains("Backend: duroxide:cap-"));
+    ensure!(durable.contains("Duroxide persisted the orchestration"));
+    ensure!(durable.contains("not external servers"));
+
+    let listed = run(&["execution", "list", "--database", &database_arg])?;
+    ensure!(listed.contains("completed\tduroxide:cap-"));
+    ensure!(listed.contains("\trefund_customer\t"));
+
     std::fs::remove_file(&database)
         .with_context(|| format!("remove temporary database {}", database.display()))?;
+    remove_if_present(&runtime_database)?;
+    remove_if_present(&runtime_database.with_extension("sqlite3-shm"))?;
+    remove_if_present(&runtime_database.with_extension("sqlite3-wal"))?;
     Ok(())
+}
+
+fn remove_if_present(path: &std::path::Path) -> anyhow::Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => {
+            Err(error).with_context(|| format!("remove temporary file {}", path.display()))
+        }
+    }
 }

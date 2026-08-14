@@ -1,6 +1,7 @@
 //! Proof-of-concept building blocks for the `mcphub-rs` gateway.
 
 pub mod capability;
+pub mod duroxide_runtime;
 pub mod execution;
 pub mod fixture;
 pub mod gateway;

@@ -4,6 +4,7 @@ use anyhow::Context;
 use clap::{Parser, Subcommand};
 use mcphub_rs::{
     capability::{CapabilityCatalog, CapabilityImplementation},
+    duroxide_runtime::DuroxideRuntime,
     execution::{EffectStatus, Execution, ExecutionStatus, ExecutionStore},
     fixture,
     gateway::{MCP_PATH, UpstreamCommand, run_gateway},
@@ -68,7 +69,7 @@ enum Command {
         #[command(subcommand)]
         command: CapabilityCommand,
     },
-    /// Create and inspect experimental capability execution records.
+    /// Run and inspect experimental capability execution records.
     Execution {
         #[arg(long, default_value = "capability-experiment.sqlite3", global = true)]
         database: PathBuf,
@@ -93,6 +94,14 @@ enum ExecutionCommand {
         capability: String,
         #[arg(long, default_value = "examples/customer-refund/capabilities.toml")]
         definition: PathBuf,
+    },
+    /// Run durable Duroxide orchestration with deterministic MCP fixture activities.
+    Run {
+        capability: String,
+        #[arg(long, default_value = "examples/customer-refund/capabilities.toml")]
+        definition: PathBuf,
+        #[arg(long, default_value = "capability-duroxide.sqlite3")]
+        runtime_database: PathBuf,
     },
     /// List recorded capability executions.
     List,
@@ -119,7 +128,7 @@ async fn main() -> anyhow::Result<()> {
         Command::FixtureOversize => fixture::write_oversized_stdout(),
         Command::Probe { url, message } => run_probe(&url, &message).await,
         Command::Capability { command } => run_capability_command(command),
-        Command::Execution { database, command } => run_execution_command(&database, command),
+        Command::Execution { database, command } => run_execution_command(&database, command).await,
     }
 }
 
@@ -151,7 +160,7 @@ fn run_capability_command(command: CapabilityCommand) -> anyhow::Result<()> {
     }
 }
 
-fn run_execution_command(
+async fn run_execution_command(
     database: &std::path::Path,
     command: ExecutionCommand,
 ) -> anyhow::Result<()> {
@@ -176,17 +185,44 @@ fn run_execution_command(
             println!("\nSimulation only: no MCP tool was invoked.");
             Ok(())
         }
+        ExecutionCommand::Run {
+            capability,
+            definition,
+            runtime_database,
+        } => {
+            let catalog = CapabilityCatalog::load(&definition)?;
+            let capability = catalog.capability(&capability).with_context(|| {
+                format!(
+                    "capability `{capability}` is not defined in {}",
+                    definition.display()
+                )
+            })?;
+            let runtime = DuroxideRuntime::open(&runtime_database).await?;
+            let id = runtime.run(&mut store, capability).await?;
+            let execution = store
+                .get_execution(id.as_str())?
+                .context("Duroxide execution was not persisted")?;
+            print_execution(&execution);
+            println!(
+                "\nDuroxide persisted the orchestration; activities used deterministic MCP fixtures, not external servers."
+            );
+            Ok(())
+        }
         ExecutionCommand::List => {
             let executions = store.list_executions()?;
             if executions.is_empty() {
                 println!("No executions recorded in {}", database.display());
                 return Ok(());
             }
-            println!("STATUS\tCAPABILITY\tSTARTED\tID");
+            println!("STATUS\tBACKEND\tCAPABILITY\tSTARTED\tID");
             for execution in executions {
                 println!(
-                    "{}\t{}\t{}\t{}",
-                    execution.status, execution.capability_id, execution.started_at, execution.id
+                    "{}\t{}\t{}\t{}\t{}",
+                    execution.status,
+                    execution.backend,
+                    execution.capability_id,
+                    execution.started_at,
+                    execution.id
                 );
             }
             Ok(())
@@ -206,6 +242,7 @@ fn print_execution(execution: &Execution) {
     println!("Capability: {}", execution.capability_id);
     println!("Owner: {}", execution.owner.as_deref().unwrap_or("unowned"));
     println!("Risk: {}", execution.risk);
+    println!("Backend: {}", execution.backend);
     println!("Status: {}", execution.status);
     println!("Started: {}", execution.started_at);
     if let Some(completed_at) = &execution.completed_at {
@@ -225,7 +262,10 @@ fn print_execution(execution: &Execution) {
         );
     }
     if execution.status == ExecutionStatus::Failed {
-        println!("\nExecution failed.");
+        println!(
+            "\nExecution failed: {}",
+            execution.error.as_deref().unwrap_or("unknown failure")
+        );
     }
 }
 

@@ -34,7 +34,13 @@ jobs:
         with:
           toolchain: 1.91.0
       - run: cargo install cargo-audit --version 0.22.2 --locked
-      - run: cargo audit --deny warnings
+      # Duroxide's SQLx declaration locks the optional MySQL/RSA branch even
+      # though it is absent from every target's resolved build graph.
+      - name: Verify ignored RSA package is not build-reachable
+        run: |
+          cargo tree --locked --all-features --target all -i rsa > /tmp/mcphub-rsa-tree.txt
+          test ! -s /tmp/mcphub-rsa-tree.txt
+      - run: cargo audit --deny warnings --ignore RUSTSEC-2023-0071
 
   dependency-policy:
     runs-on: ubuntu-latest
